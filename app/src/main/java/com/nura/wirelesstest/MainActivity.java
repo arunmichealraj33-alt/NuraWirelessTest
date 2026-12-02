@@ -2,6 +2,7 @@ package com.nura.wirelesstest;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -13,7 +14,6 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
-import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -36,6 +36,15 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         mainHandler = new Handler(Looper.getMainLooper());
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
+                }
+            } catch (Exception ignored) {}
+        }
+
         buildUi();
 
         AdbManager.setLogListener(new AdbManager.LogListener() {
@@ -118,7 +127,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("Built-in Shizuku Alternative (Wireless Pairing + Real Touch)");
+        sub.setText("Built-in Shizuku Alternative (Auto-Read Code + Real Touch)");
         sub.setTextColor(Color.parseColor("#94A3B8"));
         sub.setTextSize(11f);
         sub.setPadding(0, dp(2), 0, dp(12));
@@ -180,21 +189,39 @@ public class MainActivity extends Activity {
         pairCard.addView(wTitle);
 
         TextView wHint = new TextView(this);
-        wHint.setText("கீழே உள்ள பட்டனை அழுத்தி Developer Options-ல் 'Wireless debugging' -> 'Pair device with pairing code' அழுத்துங்க. 6-நம்பர் கோட் வந்ததும் ஆட்டோமேட்டிக்கா Pair ஆகிவிடும்!");
+        wHint.setText("கீழே உள்ள பட்டனை அழுத்தி 'Wireless debugging' -> 'Pair device with pairing code' அழுத்துங்க. 6-நம்பர் கோட் வந்ததும் ஆட்டோமேட்டிக்கா Pair ஆகும்! (அல்லது Notification-லேயே கோட் டைப் செய்யலாம்).");
         wHint.setTextColor(Color.parseColor("#94A3B8"));
         wHint.setTextSize(11f);
         wHint.setPadding(0, dp(4), 0, dp(4));
         pairCard.addView(wHint);
 
+        Button btnAboutPhone = makeBtn("📱 ABOUT PHONE (Developer Options ON பண்ண)", "#334155", "#FFFFFF");
+        btnAboutPhone.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
+                } catch (Exception e) {
+                    startActivity(new Intent(Settings.ACTION_SETTINGS));
+                }
+            }
+        });
+        pairCard.addView(btnAboutPhone);
+
         Button btnOpenDev = makeBtn("🚀 OPEN WIRELESS DEBUGGING SETTINGS", "#7C3AED", "#FFFFFF");
         btnOpenDev.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                PairingReceiver.showPairingInputNotification(MainActivity.this);
                 try {
                     startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
                 } catch (Exception e) {
-                    Toast.makeText(MainActivity.this, "About Phone -> OS/Build Number 7 முறை தொட்டு Developer Options ஆன் பண்ணுங்க!", Toast.LENGTH_LONG).show();
-                    startActivity(new Intent(Settings.ACTION_SETTINGS));
+                    Toast.makeText(MainActivity.this, "முதலில் About Phone-ல் Build Number 7 முறை தொடுங்க!", Toast.LENGTH_LONG).show();
+                    try {
+                        startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
+                    } catch (Exception e2) {
+                        startActivity(new Intent(Settings.ACTION_SETTINGS));
+                    }
                 }
             }
         });
@@ -209,7 +236,6 @@ public class MainActivity extends Activity {
         });
         pairCard.addView(btnConnect);
 
-        // Manual fallback input
         codeInput = new EditText(this);
         codeInput.setHint("Manual 6-Digit Code (தேவைப்பட்டால் மட்டும்)");
         codeInput.setHintTextColor(Color.parseColor("#64748B"));
