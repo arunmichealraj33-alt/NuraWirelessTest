@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build Test APK
@@ -20,6 +23,19 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Restore or Generate Permanent Signing Key
+        run: |
+          mkdir -p keystore
+          if [ ! -f keystore/test_permanent.keystore ]; then
+            keytool -genkeypair -alias nuratestkey -keypass android -keystore keystore/test_permanent.keystore -storepass android -dname "CN=Nura,O=AutoClicker,C=IN" -validity 10000 -keyalg RSA -keysize 2048
+          fi
+
+      - name: Auto-Commit Keystore
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "chore: save test keystore [skip ci]"
+          file_pattern: "keystore/*"
+
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v3
         with:
@@ -32,13 +48,13 @@ jobs:
           fi
           chmod +x gradlew || true
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build Release APK
+        run: ./gradlew assembleRelease --no-daemon
 
       - name: Collect APK
         run: |
           mkdir -p output_apk
-          find app/build/outputs/apk/debug/ -name "*.apk" -exec cp {} output_apk/NuraWirelessTest.apk \;
+          find app/build/outputs/apk/release/ -name "*.apk" -exec cp {} output_apk/NuraWirelessTest.apk \;
           test -s output_apk/NuraWirelessTest.apk
 
       - name: Upload Test APK
