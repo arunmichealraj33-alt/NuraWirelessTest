@@ -15,6 +15,7 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -77,33 +78,60 @@ public class GuideAccessibilityService extends AccessibilityService {
         if (now - lastScanMs < 150) return;
         lastScanMs = now;
 
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return;
+        List<AccessibilityNodeInfo> roots = new ArrayList<AccessibilityNodeInfo>();
+        AccessibilityNodeInfo activeRoot = getRootInActiveWindow();
+        if (activeRoot != null) {
+            roots.add(activeRoot);
+        }
 
-        String pkg = root.getPackageName() != null ? root.getPackageName().toString() : "";
-        boolean isSettingsApp = pkg.contains("settings") || pkg.contains("miui.securitycenter");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                List<AccessibilityWindowInfo> windows = getWindows();
+                if (windows != null) {
+                    for (int w = 0; w < windows.size(); w++) {
+                        AccessibilityWindowInfo win = windows.get(w);
+                        if (win != null) {
+                            AccessibilityNodeInfo r = win.getRoot();
+                            if (r != null && !roots.contains(r)) {
+                                roots.add(r);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
 
-        if (!isSettingsApp) {
+        if (roots.isEmpty()) return;
+
+        // 1. எல்லா விண்டோக்களிலும் "Pair with device" (6-நம்பர் கோட்) வந்துள்ளதா என முதலில் தேடுதல்
+        for (int i = 0; i < roots.size(); i++) {
+            List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
+            collectAllTextNodes(roots.get(i), allItems);
+            if (tryAutoReadPairingDialog(allItems)) {
+                return;
+            }
+        }
+
+        // 2. Settings திரையில் இருந்தால் மட்டும் பச்சை வழிகாட்டி பாக்ஸ் காட்டுதல்
+        boolean inSettings = false;
+        List<NodeInfoItem> visibleItems = new ArrayList<NodeInfoItem>();
+        for (int i = 0; i < roots.size(); i++) {
+            AccessibilityNodeInfo r = roots.get(i);
+            String pkg = r.getPackageName() != null ? r.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
+            if (pkg.contains("settings") || pkg.contains("miui.securitycenter")) {
+                inSettings = true;
+                collectVisibleNodes(r, visibleItems);
+            }
+        }
+
+        if (!inSettings || !guideOverlayEnabled) {
             removeOverlaySafe();
             return;
         }
 
-        List<NodeInfoItem> items = new ArrayList<NodeInfoItem>();
-        collectNodes(root, items);
-
-        // 1. முதலில் 6-நம்பர் Pairing Code Dialog வந்துள்ளதா எனப் பார்த்தல்
-        if (tryAutoReadPairingDialog(items)) {
-            return;
-        }
-
-        // 2. Settings-ல் எந்த விருப்பத்தைத் தொட வேண்டும் எனப் பச்சை பாக்ஸ் காட்டுதல்
-        if (guideOverlayEnabled) {
-            HighlightTarget target = findBestHighlightTarget(items);
-            if (target != null) {
-                showHighlightBox(target.bounds, target.hintText);
-            } else {
-                removeOverlaySafe();
-            }
+        HighlightTarget target = findBestHighlightTarget(visibleItems);
+        if (target != null) {
+            showHighlightBox(target.bounds, target.hintText);
         } else {
             removeOverlaySafe();
         }
@@ -144,7 +172,7 @@ public class GuideAccessibilityService extends AccessibilityService {
         if (isPairDialog && foundCode != null) {
             final String pairKey = foundCode + "@" + (foundIp != null ? foundIp + ":" + foundPort : "mdns");
             long now = System.currentTimeMillis();
-            if (pairKey.equals(lastTriedPairKey) && (now - lastPairAttemptMs < 6000)) {
+            if (pairKey.equals(lastTriedPairKey) && (now - lastPairAttemptMs < 7000)) {
                 return true;
             }
             lastTriedPairKey = pairKey;
@@ -156,9 +184,9 @@ public class GuideAccessibilityService extends AccessibilityService {
             final int finalPort = foundPort;
             final String finalCode = foundCode;
 
-            AdbManager.log("🔍 Auto-detected Pairing Code: " + finalCode
-                    + (finalIp != null ? (" (" + finalIp + ":" + finalPort + ")") : " (mDNS)"));
-            showToast("⚡ Code " + finalCode + " கிடைச்சது! Auto-Pairing...");
+            AdbManager.log("🔍 Auto-detected Code: " + finalCode
+                    + (finalIp != null ? (" at " + finalIp + ":" + finalPort) : " (mDNS)"));
+            showToast("⚡ Code " + finalCode + " எடுத்தாச்சு! Auto-Pairing...");
 
             new Thread(new Runnable() {
                 @Override
@@ -170,7 +198,14 @@ public class GuideAccessibilityService extends AccessibilityService {
                             try {
                                 paired = adb.pairDirect(finalIp, finalPort, finalCode);
                             } catch (Exception e) {
-                                AdbManager.log("Direct pair retry via mDNS: " + e.getMessage());
+                                AdbManager.log("Direct IP failed: " + e.getMessage());
+                            }
+                            if (!paired) {
+                                try {
+                                    paired = adb.pairDirect("127.0.0.1", finalPort, finalCode);
+                                } catch (Exception e) {
+                                    AdbManager.log("Localhost failed: " + e.getMessage());
+                                }
                             }
                         }
                         if (!paired) {
@@ -180,16 +215,16 @@ public class GuideAccessibilityService extends AccessibilityService {
                             Thread.sleep(500);
                             boolean connected = adb.connectAutoTls();
                             if (connected) {
-                                showToast("✅ Auto-Paired & Connected!");
+                                showToast("✅ Auto-Paired & Connected! Nura ஆப்புக்கு வாருங்கள்!");
                             } else {
                                 showToast("✅ Paired! App-ல் CONNECT அழுத்துங்க.");
                             }
                         } else {
-                            showToast("❌ Pair ஆகல! Code சரிபாருங்க.");
+                            showToast("❌ Pair ஆகல! Notification-ல் டைப் செய்யவும்.");
                         }
                     } catch (final Exception e) {
                         AdbManager.log("❌ Auto-Pair Error: " + e.getMessage());
-                        showToast("❌ Pair Error: " + e.getMessage());
+                        showToast("❌ Error: " + e.getMessage());
                     }
                 }
             }).start();
@@ -200,6 +235,12 @@ public class GuideAccessibilityService extends AccessibilityService {
     }
 
     private HighlightTarget findBestHighlightTarget(List<NodeInfoItem> items) {
+        StringBuilder full = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            full.append(items.get(i).text.toLowerCase(Locale.ROOT)).append(" ");
+        }
+        String screenTxt = full.toString();
+
         // Priority 1: Pair device with pairing code
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
@@ -213,10 +254,18 @@ public class GuideAccessibilityService extends AccessibilityService {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
             if (low.equals("wireless debugging") || low.contains("wireless debugging")) {
-                return new HighlightTarget(item.bounds, "👆 Wireless Debugging ON/திறக்கவும்");
+                return new HighlightTarget(item.bounds, "👆 Wireless Debugging ON பண்ணி உள்ளே போங்க");
             }
         }
-        // Priority 3: Xiaomi USB debugging (Security settings) / Disable permission monitoring
+        // Priority 3: Build number / Software info (Developer options unlock)
+        for (int i = 0; i < items.size(); i++) {
+            NodeInfoItem item = items.get(i);
+            String low = item.text.toLowerCase(Locale.ROOT);
+            if (low.equals("build number") || low.equals("software information") || low.contains("os version") || low.contains("miui version")) {
+                return new HighlightTarget(item.bounds, "👆 Developer Options வர இதை 7 முறை தொடுங்க");
+            }
+        }
+        // Priority 4: Xiaomi Security settings
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -224,13 +273,18 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 Touch-க்காக இதை ON பண்ணுங்க");
             }
         }
-        // Priority 4: Developer options
+        // Priority 5: Developer options main menu
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
             if (low.equals("developer options")) {
-                return new HighlightTarget(item.bounds, "👆 இதைத் திறக்கவும்");
+                return new HighlightTarget(item.bounds, "👆 உள்ளே போங்க");
             }
+        }
+        // Priority 6: Inside Developer options, tell user to scroll down
+        if (screenTxt.contains("usb debugging") || screenTxt.contains("stay awake") || screenTxt.contains("oem unlocking") || screenTxt.contains("take bug report")) {
+            Rect topBanner = new Rect(60, 140, 880, 230);
+            return new HighlightTarget(topBanner, "⬇️ கீழே Scroll பண்ணி 'Wireless debugging' தேடுங்க!");
         }
         return null;
     }
@@ -259,7 +313,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                         overlayLabel = new TextView(GuideAccessibilityService.this);
                         overlayLabel.setTextColor(Color.WHITE);
                         overlayLabel.setTextSize(12f);
-                        overlayLabel.setBackgroundColor(Color.parseColor("#CC065F46"));
+                        overlayLabel.setBackgroundColor(Color.parseColor("#DD065F46"));
                         overlayLabel.setPadding(12, 4, 12, 4);
                         overlayView.addView(overlayLabel);
                     }
@@ -275,7 +329,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
 
                     WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                            Math.max(bounds.width() + 24, 320),
+                            Math.max(bounds.width() + 24, 340),
                             bounds.height() + 56,
                             type,
                             flags,
@@ -313,7 +367,25 @@ public class GuideAccessibilityService extends AccessibilityService {
         });
     }
 
-    private void collectNodes(AccessibilityNodeInfo node, List<NodeInfoItem> out) {
+    private void collectAllTextNodes(AccessibilityNodeInfo node, List<NodeInfoItem> out) {
+        if (node == null) return;
+        try {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            if (node.getText() != null && node.getText().length() > 0) {
+                out.add(new NodeInfoItem(node.getText().toString(), r));
+            }
+            if (node.getContentDescription() != null && node.getContentDescription().length() > 0) {
+                out.add(new NodeInfoItem(node.getContentDescription().toString(), r));
+            }
+        } catch (Exception ignored) {}
+
+        for (int i = 0; i < node.getChildCount(); i++) {
+            collectAllTextNodes(node.getChild(i), out);
+        }
+    }
+
+    private void collectVisibleNodes(AccessibilityNodeInfo node, List<NodeInfoItem> out) {
         if (node == null) return;
         try {
             if (node.isVisibleToUser()) {
@@ -329,7 +401,7 @@ public class GuideAccessibilityService extends AccessibilityService {
         } catch (Exception ignored) {}
 
         for (int i = 0; i < node.getChildCount(); i++) {
-            collectNodes(node.getChild(i), out);
+            collectVisibleNodes(node.getChild(i), out);
         }
     }
 
