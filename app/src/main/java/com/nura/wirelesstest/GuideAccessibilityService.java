@@ -30,9 +30,12 @@ public class GuideAccessibilityService extends AccessibilityService {
 
     public static volatile boolean isServiceConnected = false;
     public static volatile boolean guideOverlayEnabled = true;
+    public static volatile boolean orderSpyEnabled = false;
+    public static volatile String selectedBrandKey = PhoneBrandGuide.detectBrandKey();
 
     private static final Pattern CODE_PATTERN = Pattern.compile("\\b(\\d{6})\\b");
     private static final Pattern IP_PORT_PATTERN = Pattern.compile("\\b(\\d{1,3}(?:\\.\\d{1,3}){3}):(\\d{2,5})\\b");
+    private static final Pattern PRICE_PATTERN = Pattern.compile("(?:₹|Rs\\.?)[\\s]*(\\d+)", Pattern.CASE_INSENSITIVE);
 
     private WindowManager windowManager;
     private LinearLayout overlayView;
@@ -45,11 +48,11 @@ public class GuideAccessibilityService extends AccessibilityService {
     private String lastTriedCode = "";
     private long lastPairAttemptMs = 0;
     private volatile int lastPairingPort = -1;
-    private volatile boolean hasPairedOnce = false;
 
     private String lastConnectTarget = "";
     private long lastConnectAttemptMs = 0;
     private long lastScanMs = 0;
+    private long lastSpyLogMs = 0;
 
     @Override
     public void onServiceConnected() {
@@ -123,13 +126,24 @@ public class GuideAccessibilityService extends AccessibilityService {
             return;
         }
 
-        // 1. Settings / System விண்டோக்களில் மட்டும் "Pair with device" (6-digit) தேடுதல்
         boolean inSettings = false;
         List<NodeInfoItem> visibleSettingsItems = new ArrayList<NodeInfoItem>();
 
         for (int i = 0; i < roots.size(); i++) {
             AccessibilityNodeInfo r = roots.get(i);
             String pkg = r.getPackageName() != null ? r.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
+
+            // Order Spy Mode (Ola / Uber / Porter / Rapido / Red Taxi)
+            if (orderSpyEnabled && !pkg.contains("settings") && !pkg.contains("systemui")) {
+                if (now - lastSpyLogMs > 1500) {
+                    List<NodeInfoItem> appItems = new ArrayList<NodeInfoItem>();
+                    collectVisibleNodes(r, appItems);
+                    if (trySpyOrderScreen(pkg, appItems)) {
+                        lastSpyLogMs = now;
+                    }
+                }
+            }
+
             boolean isSystemOrSettings = pkg.contains("settings")
                     || pkg.contains("vivo")
                     || pkg.contains("iqoo")
@@ -165,6 +179,47 @@ public class GuideAccessibilityService extends AccessibilityService {
         } else {
             removeOverlaySafe();
         }
+    }
+
+    private boolean trySpyOrderScreen(String pkg, List<NodeInfoItem> items) {
+        String foundBtnText = null;
+        Rect foundBtnBounds = null;
+        String foundPrice = null;
+
+        for (int i = 0; i < items.size(); i++) {
+            NodeInfoItem item = items.get(i);
+            String t = item.text.trim();
+            String low = t.toLowerCase(Locale.ROOT);
+
+            if (foundPrice == null) {
+                Matcher pm = PRICE_PATTERN.matcher(t);
+                if (pm.find()) {
+                    foundPrice = pm.group(0);
+                }
+            }
+
+            if (foundBtnText == null) {
+                if (low.equals("accept")
+                        || low.equals("match")
+                        || low.contains("accept order")
+                        || low.contains("accept ride")
+                        || low.contains("tap to accept")
+                        || low.equals("ஏற்றுக்கொள்")) {
+                    if (item.bounds.width() > 15 && item.bounds.height() > 15) {
+                        foundBtnText = t;
+                        foundBtnBounds = item.bounds;
+                    }
+                }
+            }
+        }
+
+        if (foundBtnText != null && foundBtnBounds != null) {
+            AdbManager.log("🔍 SPY [" + pkg + "] Button='" + foundBtnText
+                    + "' at (" + foundBtnBounds.centerX() + "," + foundBtnBounds.centerY() + ")"
+                    + (foundPrice != null ? (" | Fare=" + foundPrice) : ""));
+            return true;
+        }
+        return false;
     }
 
     private boolean tryAutoReadPairingDialog(List<NodeInfoItem> items) {
@@ -230,7 +285,6 @@ public class GuideAccessibilityService extends AccessibilityService {
                     AdbManager adb = AdbManager.getInstance(GuideAccessibilityService.this);
                     boolean paired = adb.pairDirect(finalIp, finalPort, finalCode);
                     if (paired) {
-                        hasPairedOnce = true;
                         PairingReceiver.cancelNotification(GuideAccessibilityService.this);
                         showToast("✅ Paired! Connecting...");
                         Thread.sleep(700);
@@ -254,7 +308,7 @@ public class GuideAccessibilityService extends AccessibilityService {
     }
 
     private void tryAutoDirectConnectFromScreen(List<NodeInfoItem> items) {
-        if (!hasPairedOnce || isPairingBusy.get() || isConnectingBusy.get()) return;
+        if (isPairingBusy.get() || isConnectingBusy.get()) return;
 
         try {
             if (AdbManager.getInstance(this).isConnected()) return;
@@ -283,6 +337,9 @@ public class GuideAccessibilityService extends AccessibilityService {
         if (!screenLow.contains("wireless debugging") || !screenLow.contains("ip address")) {
             return;
         }
+
+        boolean pairedKnown = AdbManager.isPairedOnce(this) || screenLow.contains("nurawirelesstest");
+        if (!pairedKnown) return;
 
         if (connectIp != null && connectPort > 0) {
             final String targetKey = connectIp + ":" + connectPort;
@@ -325,8 +382,9 @@ public class GuideAccessibilityService extends AccessibilityService {
             full.append(items.get(i).text.toLowerCase(Locale.ROOT)).append(" ");
         }
         String screenTxt = full.toString();
+        String brand = selectedBrandKey;
 
-        // Priority 1: Pair device with pairing code
+        // 1. Pair device with pairing code
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -334,7 +392,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 இதைத் தொடுங்க (Code வரும்)");
             }
         }
-        // Priority 2: Wireless debugging
+        // 2. Wireless debugging
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -342,15 +400,24 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 Wireless Debugging ON பண்ணி உள்ளே போங்க");
             }
         }
-        // Priority 3: Build number / Software info
+        // 3. Brand-specific Developer Options unlock items
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
-            if (low.equals("build number") || low.equals("software information") || low.contains("os version") || low.contains("miui version")) {
-                return new HighlightTarget(item.bounds, "👆 Developer Options வர இதை 7 முறை தொடுங்க");
+            if (PhoneBrandGuide.BRAND_XIAOMI.equals(brand) && (low.contains("miui version") || low.contains("os version"))) {
+                return new HighlightTarget(item.bounds, "👆 7 முறை தொடுங்க (Developer Options)");
+            }
+            if (PhoneBrandGuide.BRAND_OPPO.equals(brand) && (low.equals("version") || low.equals("about device"))) {
+                return new HighlightTarget(item.bounds, "👆 உள்ளே போய் Build Number 7 முறை தொடுங்க");
+            }
+            if (low.equals("build number")) {
+                return new HighlightTarget(item.bounds, "👆 இதை 7 முறை தொடுங்க (Developer Options)");
+            }
+            if (low.equals("software information")) {
+                return new HighlightTarget(item.bounds, "👆 உள்ளே போய் Build Number 7 முறை தொடுங்க");
             }
         }
-        // Priority 4: Xiaomi Security settings
+        // 4. Brand-specific Security toggles inside Developer Options
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -358,15 +425,21 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 Touch-க்காக இதை ON பண்ணுங்க");
             }
         }
-        // Priority 5: Developer options main menu
+        // 5. Developer options / Additional settings / System management menus
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
             if (low.equals("developer options")) {
-                return new HighlightTarget(item.bounds, "👆 உள்ளே போங்க");
+                return new HighlightTarget(item.bounds, "👆 Developer Options உள்ளே போங்க");
+            }
+            if (PhoneBrandGuide.BRAND_VIVO.equals(brand) && low.equals("system management")) {
+                return new HighlightTarget(item.bounds, "👆 இதற்குள் Developer Options இருக்கு");
+            }
+            if (PhoneBrandGuide.BRAND_XIAOMI.equals(brand) && low.equals("additional settings")) {
+                return new HighlightTarget(item.bounds, "👆 இதற்குள் Developer Options இருக்கு");
             }
         }
-        // Priority 6: Inside Developer options scroll hint
+        // 6. Scroll guidance inside Developer options
         if (screenTxt.contains("usb debugging") || screenTxt.contains("stay awake") || screenTxt.contains("oem unlocking") || screenTxt.contains("take bug report")) {
             Rect topBanner = new Rect(60, 140, 880, 230);
             return new HighlightTarget(topBanner, "⬇️ கீழே Scroll பண்ணி 'Wireless debugging' தேடுங்க!");
