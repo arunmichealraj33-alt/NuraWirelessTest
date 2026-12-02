@@ -1,7 +1,11 @@
 package com.nura.wirelesstest;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -14,6 +18,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.DisplayMetrics;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -24,18 +29,50 @@ import android.widget.Toast;
 
 public class MainActivity extends Activity {
 
-    private TextView statusBanner;
-    private TextView permStatusTxt;
+    private static final String PREFS_NAME = "NURA_WIRELESS_PREFS";
+    private static final String KEY_BRAND = "selected_brand_key";
+
+    private Handler mainHandler;
+    private SharedPreferences prefs;
+    private String selectedBrandKey;
+    private boolean isManualBrand = false;
+
+    // Two Pages
+    private ScrollView wizardScroll;
+    private ScrollView testScroll;
+
+    // Wizard Views
+    private TextView deviceBadgeTxt;
+    private TextView[] stepSubViews = new TextView[5];
+    private TextView[] stepTickViews = new TextView[5];
+    private LinearLayout[] stepCardViews = new LinearLayout[5];
+    private LinearLayout setupBannerBox;
+    private TextView setupBannerTick;
+    private TextView setupBannerTitle;
+    private TextView setupBannerSub;
+
+    // Test Page Views
+    private TextView testStatusTxt;
     private TextView logTextView;
-    private EditText codeInput;
+    private Button btnSpyToggle;
     private EditText xInput;
     private EditText yInput;
-    private Handler mainHandler;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         mainHandler = new Handler(Looper.getMainLooper());
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+
+        String savedBrand = prefs.getString(KEY_BRAND, "");
+        if (savedBrand.isEmpty()) {
+            selectedBrandKey = PhoneBrandGuide.detectBrandKey();
+            isManualBrand = false;
+        } else {
+            selectedBrandKey = savedBrand;
+            isManualBrand = true;
+        }
+        GuideAccessibilityService.selectedBrandKey = selectedBrandKey;
 
         if (Build.VERSION.SDK_INT >= 33) {
             try {
@@ -45,7 +82,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }
 
-        buildUi();
+        buildRootUi();
 
         AdbManager.setLogListener(new AdbManager.LogListener() {
             @Override
@@ -53,7 +90,7 @@ public class MainActivity extends Activity {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        refreshStatusAndLogs();
+                        refreshAllStates();
                     }
                 });
             }
@@ -63,248 +100,372 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        refreshStatusAndLogs();
+        refreshAllStates();
+        // ஏற்கனவே Pair ஆகியிருந்தால் பின்னணியில் தானாக Connect ஆக முயற்சி செய்யும்
+        if (AdbManager.isPairedOnce(this)) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        AdbManager adb = AdbManager.getInstance(MainActivity.this);
+                        if (!adb.isConnected()) {
+                            adb.connectAutoTls();
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }).start();
+        }
     }
 
     private int dp(int val) {
         return Math.round(val * getResources().getDisplayMetrics().density);
     }
 
-    private GradientDrawable boxBg(String fillHex, int radiusDp, String strokeHex) {
+    private GradientDrawable roundBg(String fillHex, int radiusDp, int strokeDp, String strokeHex) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(Color.parseColor(fillHex));
         gd.setCornerRadius(dp(radiusDp));
-        if (strokeHex != null) {
-            gd.setStroke(dp(1), Color.parseColor(strokeHex));
+        if (strokeHex != null && strokeDp > 0) {
+            gd.setStroke(dp(strokeDp), Color.parseColor(strokeHex));
         }
         return gd;
     }
 
-    private Button makeBtn(String label, String bgHex, String textHex) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextColor(Color.parseColor(textHex));
-        b.setTextSize(13f);
-        b.setTypeface(null, Typeface.BOLD);
-        b.setBackground(boxBg(bgHex, 12, null));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
-        );
-        lp.topMargin = dp(8);
-        b.setLayoutParams(lp);
-        return b;
+    private void buildRootUi() {
+        LinearLayout rootWrapper = new LinearLayout(this);
+        rootWrapper.setOrientation(LinearLayout.VERTICAL);
+        rootWrapper.setBackgroundColor(Color.parseColor("#050A18"));
+
+        wizardScroll = buildWizardPage();
+        testScroll = buildTestPage();
+        testScroll.setVisibility(View.GONE);
+
+        rootWrapper.addView(wizardScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT
+        ));
+        rootWrapper.addView(testScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        setContentView(rootWrapper);
+        refreshAllStates();
     }
 
-    private LinearLayout makeCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(boxBg("#131D31", 16, "#1E293B"));
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+    private ScrollView buildWizardPage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(14), dp(14), dp(14), dp(22));
+        scroll.addView(container);
+
+        // Top Header
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(0, 0, 0, dp(10));
+
+        TextView iconBadge = new TextView(this);
+        iconBadge.setText("⚙️⚡");
+        iconBadge.setTextSize(22f);
+        iconBadge.setGravity(Gravity.CENTER);
+        iconBadge.setBackground(roundBg("#0C1E3A", 14, 2, "#38BDF8"));
+        iconBadge.setPadding(dp(10), dp(8), dp(10), dp(8));
+        headerRow.addView(iconBadge);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setPadding(dp(12), 0, 0, 0);
+
+        TextView appTitle = new TextView(this);
+        appTitle.setText("Nura Auto Clicker");
+        appTitle.setTextColor(Color.parseColor("#FACC15"));
+        appTitle.setTextSize(20f);
+        appTitle.setTypeface(null, Typeface.BOLD);
+        titleCol.addView(appTitle);
+
+        TextView appSub = new TextView(this);
+        appSub.setText("— Smart ADB Setup Wizard —");
+        appSub.setTextColor(Color.parseColor("#7DD3FC"));
+        appSub.setTextSize(12f);
+        titleCol.addView(appSub);
+        headerRow.addView(titleCol);
+        container.addView(headerRow);
+
+        // Detected Device Cyan Pill + Change Button
+        LinearLayout devicePill = new LinearLayout(this);
+        devicePill.setOrientation(LinearLayout.HORIZONTAL);
+        devicePill.setGravity(Gravity.CENTER_VERTICAL);
+        devicePill.setBackground(roundBg("#081B33", 20, 1, "#00E5FF"));
+        devicePill.setPadding(dp(12), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams dpLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        lp.bottomMargin = dp(12);
-        card.setLayoutParams(lp);
-        return card;
+        dpLp.bottomMargin = dp(12);
+        devicePill.setLayoutParams(dpLp);
+
+        deviceBadgeTxt = new TextView(this);
+        deviceBadgeTxt.setTextColor(Color.parseColor("#E0F2FE"));
+        deviceBadgeTxt.setTextSize(12f);
+        deviceBadgeTxt.setTypeface(null, Typeface.BOLD);
+        deviceBadgeTxt.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ));
+        devicePill.addView(deviceBadgeTxt);
+
+        Button btnChangeBrand = new Button(this);
+        btnChangeBrand.setText("Change ▾");
+        btnChangeBrand.setAllCaps(false);
+        btnChangeBrand.setTextColor(Color.WHITE);
+        btnChangeBrand.setTextSize(11f);
+        btnChangeBrand.setTypeface(null, Typeface.BOLD);
+        btnChangeBrand.setBackground(roundBg("#0369A1", 14, 1, "#38BDF8"));
+        btnChangeBrand.setPadding(dp(10), 0, dp(10), 0);
+        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)
+        );
+        btnChangeBrand.setLayoutParams(cbLp);
+        btnChangeBrand.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showBrandPickerDialog();
+            }
+        });
+        devicePill.addView(btnChangeBrand);
+        container.addView(devicePill);
+
+        // 5 Neon Wizard Cards
+        String[] titles = new String[] {
+                "App Permissions",
+                "Enable Developer Options",
+                "USB Debugging & Security",
+                "Wireless Debugging & Auto-Pair",
+                "Connect Wireless ADB"
+        };
+
+        for (int i = 0; i < 5; i++) {
+            final int stepIndex = i;
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setBackground(roundBg("#0D1B36", 18, 1, "#1D4ED8"));
+            card.setPadding(dp(12), dp(11), dp(12), dp(11));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            cLp.bottomMargin = dp(9);
+            card.setLayoutParams(cLp);
+
+            // Number Circle
+            TextView numBadge = new TextView(this);
+            numBadge.setText(String.valueOf(i + 1));
+            numBadge.setTextColor(Color.WHITE);
+            numBadge.setTextSize(15f);
+            numBadge.setTypeface(null, Typeface.BOLD);
+            numBadge.setGravity(Gravity.CENTER);
+            numBadge.setBackground(roundBg("#0284C7", 18, 1, "#38BDF8"));
+            LinearLayout.LayoutParams nbLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            numBadge.setLayoutParams(nbLp);
+            card.addView(numBadge);
+
+            // Title + Subtitle
+            LinearLayout textCol = new LinearLayout(this);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            textCol.setPadding(dp(12), 0, dp(8), 0);
+            textCol.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ));
+
+            TextView tView = new TextView(this);
+            tView.setText(titles[i]);
+            tView.setTextColor(Color.WHITE);
+            tView.setTextSize(14f);
+            tView.setTypeface(null, Typeface.BOLD);
+            textCol.addView(tView);
+
+            TextView sView = new TextView(this);
+            sView.setTextColor(Color.parseColor("#CBD5E1"));
+            sView.setTextSize(11f);
+            sView.setPadding(0, dp(2), 0, 0);
+            textCol.addView(sView);
+            card.addView(textCol);
+
+            // Right Status Circle (✓ or !)
+            TextView tickView = new TextView(this);
+            tickView.setText("!");
+            tickView.setTextColor(Color.WHITE);
+            tickView.setTextSize(14f);
+            tickView.setTypeface(null, Typeface.BOLD);
+            tickView.setGravity(Gravity.CENTER);
+            tickView.setBackground(roundBg("#DC2626", 16, 1, "#FCA5A5"));
+            tickView.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
+            card.addView(tickView);
+
+            card.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    handleWizardStepClick(stepIndex);
+                }
+            });
+
+            stepCardViews[i] = card;
+            stepSubViews[i] = sView;
+            stepTickViews[i] = tickView;
+            container.addView(card);
+        }
+
+        // Setup Complete Banner
+        setupBannerBox = new LinearLayout(this);
+        setupBannerBox.setOrientation(LinearLayout.HORIZONTAL);
+        setupBannerBox.setGravity(Gravity.CENTER_VERTICAL);
+        setupBannerBox.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        sbLp.topMargin = dp(4);
+        sbLp.bottomMargin = dp(12);
+        setupBannerBox.setLayoutParams(sbLp);
+
+        setupBannerTick = new TextView(this);
+        setupBannerTick.setText("✓");
+        setupBannerTick.setTextColor(Color.parseColor("#059669"));
+        setupBannerTick.setTextSize(18f);
+        setupBannerTick.setTypeface(null, Typeface.BOLD);
+        setupBannerTick.setGravity(Gravity.CENTER);
+        setupBannerTick.setBackground(roundBg("#FFFFFF", 18, 0, null));
+        setupBannerTick.setLayoutParams(new LinearLayout.LayoutParams(dp(36), dp(36)));
+        setupBannerBox.addView(setupBannerTick);
+
+        LinearLayout sbTextCol = new LinearLayout(this);
+        sbTextCol.setOrientation(LinearLayout.VERTICAL);
+        sbTextCol.setPadding(dp(12), 0, 0, 0);
+
+        setupBannerTitle = new TextView(this);
+        setupBannerTitle.setTextColor(Color.WHITE);
+        setupBannerTitle.setTextSize(17f);
+        setupBannerTitle.setTypeface(null, Typeface.BOLD);
+        sbTextCol.addView(setupBannerTitle);
+
+        setupBannerSub = new TextView(this);
+        setupBannerSub.setTextColor(Color.parseColor("#ECFDF5"));
+        setupBannerSub.setTextSize(11f);
+        sbTextCol.addView(setupBannerSub);
+        setupBannerBox.addView(sbTextCol);
+        container.addView(setupBannerBox);
+
+        // Bottom Row: Back & Next
+        LinearLayout bottomRow = new LinearLayout(this);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button btnBack = new Button(this);
+        btnBack.setText("← Reset Pair");
+        btnBack.setAllCaps(false);
+        btnBack.setTextColor(Color.WHITE);
+        btnBack.setTextSize(14f);
+        btnBack.setTypeface(null, Typeface.BOLD);
+        btnBack.setBackground(roundBg("#0284C7", 22, 1, "#38BDF8"));
+        LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        bbLp.rightMargin = dp(8);
+        btnBack.setLayoutParams(bbLp);
+        btnBack.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                AdbManager.setPairedOnce(MainActivity.this, false);
+                Toast.makeText(MainActivity.this, "🔄 Pair நிலை Reset செய்யப்பட்டது", Toast.LENGTH_SHORT).show();
+                refreshAllStates();
+            }
+        });
+        bottomRow.addView(btnBack);
+
+        Button btnNext = new Button(this);
+        btnNext.setText("Next (Test) →");
+        btnNext.setAllCaps(false);
+        btnNext.setTextColor(Color.WHITE);
+        btnNext.setTextSize(14f);
+        btnNext.setTypeface(null, Typeface.BOLD);
+        btnNext.setBackground(roundBg("#10B981", 22, 1, "#6EE7B7"));
+        LinearLayout.LayoutParams nbLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        nbLp.leftMargin = dp(8);
+        btnNext.setLayoutParams(nbLp);
+        btnNext.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                wizardScroll.setVisibility(View.GONE);
+                testScroll.setVisibility(View.VISIBLE);
+                refreshAllStates();
+            }
+        });
+        bottomRow.addView(btnNext);
+        container.addView(bottomRow);
+
+        return scroll;
     }
 
-    private void buildUi() {
-        ScrollView rootScroll = new ScrollView(this);
-        rootScroll.setBackgroundColor(Color.parseColor("#0B0F19"));
+    private ScrollView buildTestPage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(14), dp(14), dp(14), dp(24));
-        rootScroll.addView(root);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(14), dp(14), dp(14), dp(24));
+        scroll.addView(container);
 
-        // Title
         TextView title = new TextView(this);
-        title.setText("⚡ NURA WIRELESS ADB TEST");
+        title.setText("⚡ Real Touch & Order Spy Test");
         title.setTextColor(Color.parseColor("#38BDF8"));
         title.setTextSize(18f);
         title.setTypeface(null, Typeface.BOLD);
-        root.addView(title);
+        container.addView(title);
 
-        TextView sub = new TextView(this);
-        sub.setText("Built-in Shizuku Alternative (Auto-Read Code + Real Touch)");
-        sub.setTextColor(Color.parseColor("#94A3B8"));
-        sub.setTextSize(11f);
-        sub.setPadding(0, dp(2), 0, dp(12));
-        root.addView(sub);
-
-        // Status Card
-        LinearLayout statusCard = makeCard();
-        statusBanner = new TextView(this);
-        statusBanner.setText("Status: Checking...");
-        statusBanner.setTextSize(15f);
-        statusBanner.setTypeface(null, Typeface.BOLD);
-        statusCard.addView(statusBanner);
-
-        permStatusTxt = new TextView(this);
-        permStatusTxt.setTextSize(12f);
-        permStatusTxt.setTextColor(Color.parseColor("#CBD5E1"));
-        permStatusTxt.setPadding(0, dp(6), 0, 0);
-        statusCard.addView(permStatusTxt);
-        root.addView(statusCard);
-
-        // Step 1 Card: Guide Permissions
-        LinearLayout permCard = makeCard();
-        TextView pTitle = new TextView(this);
-        pTitle.setText("1️⃣ Auto-Guide & Auto-Code Reader Permissions");
-        pTitle.setTextColor(Color.WHITE);
-        pTitle.setTextSize(14f);
-        pTitle.setTypeface(null, Typeface.BOLD);
-        permCard.addView(pTitle);
-
-        Button btnOvl = makeBtn("Enable Overlay (பச்சை பாக்ஸ் வழிகாட்டி)", "#0284C7", "#FFFFFF");
-        btnOvl.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
-                    startActivity(i);
-                }
-            }
-        });
-        permCard.addView(btnOvl);
-
-        Button btnAcc = makeBtn("Enable Accessibility (Auto Code Reader)", "#059669", "#FFFFFF");
-        btnAcc.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            }
-        });
-        permCard.addView(btnAcc);
-        root.addView(permCard);
-
-        // Step 2 Card: Wireless Debugging & Pairing
-        LinearLayout pairCard = makeCard();
-        TextView wTitle = new TextView(this);
-        wTitle.setText("2️⃣ Wireless Debugging Pair & Connect");
-        wTitle.setTextColor(Color.WHITE);
-        wTitle.setTextSize(14f);
-        wTitle.setTypeface(null, Typeface.BOLD);
-        pairCard.addView(wTitle);
-
-        TextView wHint = new TextView(this);
-        wHint.setText("கீழே உள்ள பட்டனை அழுத்தி 'Wireless debugging' -> 'Pair device with pairing code' அழுத்துங்க. 6-நம்பர் கோட் வந்ததும் ஆட்டோமேட்டிக்கா Pair ஆகும்! (அல்லது Notification-லேயே கோட் டைப் செய்யலாம்).");
-        wHint.setTextColor(Color.parseColor("#94A3B8"));
-        wHint.setTextSize(11f);
-        wHint.setPadding(0, dp(4), 0, dp(4));
-        pairCard.addView(wHint);
-
-        Button btnAboutPhone = makeBtn("📱 ABOUT PHONE (Developer Options ON பண்ண)", "#334155", "#FFFFFF");
-        btnAboutPhone.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                try {
-                    startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
-                } catch (Exception e) {
-                    startActivity(new Intent(Settings.ACTION_SETTINGS));
-                }
-            }
-        });
-        pairCard.addView(btnAboutPhone);
-
-        Button btnOpenDev = makeBtn("🚀 OPEN WIRELESS DEBUGGING SETTINGS", "#7C3AED", "#FFFFFF");
-        btnOpenDev.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                PairingReceiver.showPairingInputNotification(MainActivity.this);
-                try {
-                    startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
-                } catch (Exception e) {
-                    Toast.makeText(MainActivity.this, "முதலில் About Phone-ல் Build Number 7 முறை தொடுங்க!", Toast.LENGTH_LONG).show();
-                    try {
-                        startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
-                    } catch (Exception e2) {
-                        startActivity(new Intent(Settings.ACTION_SETTINGS));
-                    }
-                }
-            }
-        });
-        pairCard.addView(btnOpenDev);
-
-        Button btnConnect = makeBtn("🔗 CONNECT NOW (Already Paired)", "#0284C7", "#FFFFFF");
-        btnConnect.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                connectInBg();
-            }
-        });
-        pairCard.addView(btnConnect);
-
-        codeInput = new EditText(this);
-        codeInput.setHint("Manual 6-Digit Code (தேவைப்பட்டால் மட்டும்)");
-        codeInput.setHintTextColor(Color.parseColor("#64748B"));
-        codeInput.setTextColor(Color.WHITE);
-        codeInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        codeInput.setBackground(boxBg("#070B13", 10, "#1E293B"));
-        codeInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams ciLp = new LinearLayout.LayoutParams(
+        testStatusTxt = new TextView(this);
+        testStatusTxt.setTextSize(14f);
+        testStatusTxt.setTypeface(null, Typeface.BOLD);
+        testStatusTxt.setPadding(dp(12), dp(12), dp(12), dp(12));
+        testStatusTxt.setBackground(roundBg("#0D1B36", 14, 1, "#1E293B"));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        ciLp.topMargin = dp(10);
-        codeInput.setLayoutParams(ciLp);
-        pairCard.addView(codeInput);
+        stLp.topMargin = dp(10);
+        stLp.bottomMargin = dp(12);
+        testStatusTxt.setLayoutParams(stLp);
+        container.addView(testStatusTxt);
 
-        Button btnManualPair = makeBtn("PAIR WITH CODE (mDNS)", "#D97706", "#FFFFFF");
-        btnManualPair.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                final String code = codeInput.getText().toString().trim();
-                if (code.length() != 6) {
-                    Toast.makeText(MainActivity.this, "6-நம்பர் கோட் தேவை!", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            AdbManager adb = AdbManager.getInstance(MainActivity.this);
-                            if (adb.discoverAndPair(code)) {
-                                Thread.sleep(500);
-                                adb.connectAutoTls();
-                            }
-                        } catch (final Exception e) {
-                            AdbManager.log("❌ Manual Pair Error: " + e.getMessage());
-                        }
-                    }
-                }).start();
-            }
-        });
-        pairCard.addView(btnManualPair);
-        root.addView(pairCard);
+        // Touch Test Card
+        LinearLayout touchCard = new LinearLayout(this);
+        touchCard.setOrientation(LinearLayout.VERTICAL);
+        touchCard.setBackground(roundBg("#0D1B36", 16, 1, "#1D4ED8"));
+        touchCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        tcLp.bottomMargin = dp(12);
+        touchCard.setLayoutParams(tcLp);
 
-        // Step 3 Card: Test Hardware Tap & Shell
-        LinearLayout testCard = makeCard();
-        TextView tTitle = new TextView(this);
-        tTitle.setText("3️⃣ Real Hardware Touch Test (Ola / Uber / Porter)");
-        tTitle.setTextColor(Color.WHITE);
-        tTitle.setTextSize(14f);
-        tTitle.setTypeface(null, Typeface.BOLD);
-        testCard.addView(tTitle);
+        TextView tcTitle = new TextView(this);
+        tcTitle.setText("1️⃣ Wireless ADB Shell & Touch Test");
+        tcTitle.setTextColor(Color.WHITE);
+        tcTitle.setTextSize(14f);
+        tcTitle.setTypeface(null, Typeface.BOLD);
+        touchCard.addView(tcTitle);
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int defX = dm.widthPixels / 2;
-        int defY = (int) (dm.heightPixels * 0.82f);
+        final int defX = dm.widthPixels / 2;
+        final int defY = (int) (dm.heightPixels * 0.82f);
 
         LinearLayout xyRow = new LinearLayout(this);
         xyRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams xyLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        rowLp.topMargin = dp(8);
-        xyRow.setLayoutParams(rowLp);
+        xyLp.topMargin = dp(8);
+        xyRow.setLayoutParams(xyLp);
 
         xInput = new EditText(this);
         xInput.setText(String.valueOf(defX));
-        xInput.setHint("X");
         xInput.setTextColor(Color.WHITE);
         xInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        xInput.setBackground(boxBg("#070B13", 10, "#1E293B"));
+        xInput.setBackground(roundBg("#050A18", 10, 1, "#1E293B"));
         xInput.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams xLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         xLp.rightMargin = dp(6);
@@ -313,18 +474,16 @@ public class MainActivity extends Activity {
 
         yInput = new EditText(this);
         yInput.setText(String.valueOf(defY));
-        yInput.setHint("Y");
         yInput.setTextColor(Color.WHITE);
         yInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        yInput.setBackground(boxBg("#070B13", 10, "#1E293B"));
+        yInput.setBackground(roundBg("#050A18", 10, 1, "#1E293B"));
         yInput.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams yLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        yInput.setLayoutParams(yLp);
+        yInput.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         xyRow.addView(yInput);
-        testCard.addView(xyRow);
+        touchCard.addView(xyRow);
 
-        Button btnTestShell = makeBtn("🖥 TEST SHELL (whoami / id)", "#0F766E", "#FFFFFF");
-        btnTestShell.setOnClickListener(new View.OnClickListener() {
+        Button btnShell = makeTestBtn("🖥 TEST SHELL (whoami / id)", "#0F766E", "#FFFFFF");
+        btnShell.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 new Thread(new Runnable() {
@@ -334,16 +493,16 @@ public class MainActivity extends Activity {
                             String out = AdbManager.getInstance(MainActivity.this).runShellCommand("id");
                             AdbManager.log("Shell Output: " + out);
                         } catch (Exception e) {
-                            AdbManager.log("❌ Shell Test Error: " + e.getMessage());
+                            AdbManager.log("❌ Shell Error: " + e.getMessage());
                         }
                     }
                 }).start();
             }
         });
-        testCard.addView(btnTestShell);
+        touchCard.addView(btnShell);
 
-        Button btnTestTap = makeBtn("👆 TEST HARDWARE TAP IN 5 SEC", "#10B981", "#030712");
-        btnTestTap.setOnClickListener(new View.OnClickListener() {
+        Button btnTap = makeTestBtn("👆 TEST HARDWARE TAP IN 5 SEC", "#10B981", "#030712");
+        btnTap.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 int x = defX;
@@ -355,9 +514,7 @@ public class MainActivity extends Activity {
 
                 final int tx = x;
                 final int ty = y;
-                Toast.makeText(MainActivity.this, "⏳ 5 வினாடியில் (" + tx + ", " + ty + ") இடத்தில் டச் ஆகும்! இப்போ Ola/Uber திறங்க...", Toast.LENGTH_LONG).show();
-                AdbManager.log("⏳ 5s countdown started for tap (" + tx + ", " + ty + ")");
-
+                Toast.makeText(MainActivity.this, "⏳ 5 வினாடியில் (" + tx + ", " + ty + ") டச் ஆகும்! Porter/Ola திறங்க...", Toast.LENGTH_LONG).show();
                 mainHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
@@ -366,7 +523,7 @@ public class MainActivity extends Activity {
                             public void run() {
                                 try {
                                     AdbManager.getInstance(MainActivity.this).sendHardwareTap(tx, ty);
-                                } catch (final Exception e) {
+                                } catch (Exception e) {
                                     AdbManager.log("❌ Tap Error: " + e.getMessage());
                                 }
                             }
@@ -375,14 +532,59 @@ public class MainActivity extends Activity {
                 }, 5000);
             }
         });
-        testCard.addView(btnTestTap);
-        root.addView(testCard);
+        touchCard.addView(btnTap);
+        container.addView(touchCard);
 
-        // Live Log Card
-        LinearLayout logCard = makeCard();
+        // Order Spy Card
+        LinearLayout spyCard = new LinearLayout(this);
+        spyCard.setOrientation(LinearLayout.VERTICAL);
+        spyCard.setBackground(roundBg("#0D1B36", 16, 1, "#7C3AED"));
+        spyCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        scLp.bottomMargin = dp(12);
+        spyCard.setLayoutParams(scLp);
+
+        TextView spTitle = new TextView(this);
+        spTitle.setText("2️⃣ Order Scanner Spy (Ola / Uber / Porter)");
+        spTitle.setTextColor(Color.WHITE);
+        spTitle.setTextSize(14f);
+        spTitle.setTypeface(null, Typeface.BOLD);
+        spyCard.addView(spTitle);
+
+        TextView spDesc = new TextView(this);
+        spDesc.setText("இதை ON பண்ணிட்டு Porter/Ola/Uber திறந்தால், ஆர்டர் Accept/Match பட்டன் பெயர் மற்றும் (X,Y) இடம் கீழே Log-ல் பதிவாகும்.");
+        spDesc.setTextColor(Color.parseColor("#CBD5E1"));
+        spDesc.setTextSize(11f);
+        spDesc.setPadding(0, dp(4), 0, dp(4));
+        spyCard.addView(spDesc);
+
+        btnSpyToggle = makeTestBtn("🔍 ORDER SPY: OFF", "#334155", "#FFFFFF");
+        btnSpyToggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                GuideAccessibilityService.orderSpyEnabled = !GuideAccessibilityService.orderSpyEnabled;
+                refreshAllStates();
+            }
+        });
+        spyCard.addView(btnSpyToggle);
+        container.addView(spyCard);
+
+        // Log Box
+        LinearLayout logCard = new LinearLayout(this);
+        logCard.setOrientation(LinearLayout.VERTICAL);
+        logCard.setBackground(roundBg("#0D1B36", 16, 1, "#1E293B"));
+        logCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams lcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        lcLp.bottomMargin = dp(12);
+        logCard.setLayoutParams(lcLp);
+
         TextView lTitle = new TextView(this);
-        lTitle.setText("📜 Live Logs");
-        lTitle.setTextColor(Color.parseColor("#FBBF24"));
+        lTitle.setText("📜 Logs");
+        lTitle.setTextColor(Color.parseColor("#FACC15"));
         lTitle.setTextSize(13f);
         lTitle.setTypeface(null, Typeface.BOLD);
         logCard.addView(lTitle);
@@ -393,46 +595,191 @@ public class MainActivity extends Activity {
         logTextView.setTypeface(Typeface.MONOSPACE);
         logTextView.setPadding(0, dp(6), 0, 0);
         logCard.addView(logTextView);
-        root.addView(logCard);
+        container.addView(logCard);
 
-        setContentView(rootScroll);
-    }
-
-    private void connectInBg() {
-        new Thread(new Runnable() {
+        Button btnBackWizard = makeTestBtn("← Back to Setup Wizard", "#0284C7", "#FFFFFF");
+        btnBackWizard.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void run() {
-                try {
-                    AdbManager.getInstance(MainActivity.this).connectAutoTls();
-                } catch (Exception e) {
-                    AdbManager.log("❌ Connect Error: " + e.getMessage());
-                }
+            public void onClick(View v) {
+                testScroll.setVisibility(View.GONE);
+                wizardScroll.setVisibility(View.VISIBLE);
+                refreshAllStates();
             }
-        }).start();
+        });
+        container.addView(btnBackWizard);
+
+        return scroll;
     }
 
-    private void refreshStatusAndLogs() {
+    private Button makeTestBtn(String label, String bgHex, String textHex) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.parseColor(textHex));
+        b.setTextSize(13f);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setBackground(roundBg(bgHex, 12, 0, null));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
+        );
+        lp.topMargin = dp(8);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void showBrandPickerDialog() {
+        final String[] keys = PhoneBrandGuide.ALL_KEYS;
+        final String[] labels = new String[keys.length + 1];
+        labels[0] = "🤖 Auto-Detected (" + PhoneBrandGuide.getAutoDetectedDeviceLabel() + ")";
+        for (int i = 0; i < keys.length; i++) {
+            labels[i + 1] = PhoneBrandGuide.getBrandDisplayName(keys[i]);
+        }
+
+        new AlertDialog.Builder(this)
+                .setTitle("Select Phone Brand")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which == 0) {
+                            isManualBrand = false;
+                            selectedBrandKey = PhoneBrandGuide.detectBrandKey();
+                            prefs.edit().remove(KEY_BRAND).apply();
+                        } else {
+                            isManualBrand = true;
+                            selectedBrandKey = keys[which - 1];
+                            prefs.edit().putString(KEY_BRAND, selectedBrandKey).apply();
+                        }
+                        GuideAccessibilityService.selectedBrandKey = selectedBrandKey;
+                        refreshAllStates();
+                    }
+                })
+                .show();
+    }
+
+    private void handleWizardStepClick(int stepIndex) {
+        if (stepIndex == 0) {
+            boolean hasOvl = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
+            if (!hasOvl) {
+                Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+            } else {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            }
+        } else if (stepIndex == 1) {
+            if (!PhoneBrandGuide.isDeveloperOptionsEnabled(this)) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
+                } catch (Exception e) {
+                    startActivity(new Intent(Settings.ACTION_SETTINGS));
+                }
+            } else {
+                Toast.makeText(this, "✅ Developer Options ஏற்கனவே ON ஆக உள்ளது!", Toast.LENGTH_SHORT).show();
+                openDeveloperSettingsSafe();
+            }
+        } else if (stepIndex == 2) {
+            openDeveloperSettingsSafe();
+        } else if (stepIndex == 3) {
+            PairingReceiver.showPairingInputNotification(this);
+            openDeveloperSettingsSafe();
+        } else if (stepIndex == 4) {
+            Toast.makeText(this, "⏳ Connecting Wireless ADB...", Toast.LENGTH_SHORT).show();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        AdbManager.getInstance(MainActivity.this).connectAutoTls();
+                    } catch (Exception e) {
+                        AdbManager.log("❌ Connect Error: " + e.getMessage());
+                    }
+                }
+            }).start();
+        }
+    }
+
+    private void openDeveloperSettingsSafe() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        } catch (Exception e) {
+            Toast.makeText(this, "முதலில் Step 2-ல் Developer Options ஆன் பண்ணுங்க!", Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
+            } catch (Exception e2) {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            }
+        }
+    }
+
+    private void refreshAllStates() {
+        if (isManualBrand) {
+            deviceBadgeTxt.setText("📱 Selected: " + PhoneBrandGuide.getBrandDisplayName(selectedBrandKey));
+        } else {
+            deviceBadgeTxt.setText("📱 Detected: " + PhoneBrandGuide.getAutoDetectedDeviceLabel());
+        }
+
         boolean hasOvl = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
         boolean hasAcc = GuideAccessibilityService.isServiceConnected;
+        boolean step1Done = hasOvl && hasAcc;
+        boolean step2Done = PhoneBrandGuide.isDeveloperOptionsEnabled(this);
+        boolean step3Done = PhoneBrandGuide.isUsbDebuggingEnabled(this);
         boolean adbConnected = false;
         try {
             adbConnected = AdbManager.getInstance(this).isConnected();
         } catch (Exception ignored) {}
+        boolean step4Done = AdbManager.isPairedOnce(this) || adbConnected;
+        boolean step5Done = adbConnected;
 
-        if (adbConnected) {
-            statusBanner.setText("Wireless ADB: CONNECTED ✅");
-            statusBanner.setTextColor(Color.parseColor("#10B981"));
-        } else {
-            statusBanner.setText("Wireless ADB: NOT CONNECTED ❌");
-            statusBanner.setTextColor(Color.parseColor("#F43F5E"));
+        stepSubViews[0].setText("Overlay: " + (hasOvl ? "ON ✓" : "Tap to allow") + "  |  Accessibility: " + (hasAcc ? "ON ✓" : "Tap to allow"));
+        stepSubViews[1].setText(PhoneBrandGuide.getDevOptionsSubtitle(selectedBrandKey));
+        stepSubViews[2].setText(PhoneBrandGuide.getUsbSecuritySubtitle(selectedBrandKey));
+        stepSubViews[3].setText(PhoneBrandGuide.getWirelessSubtitle(selectedBrandKey));
+        stepSubViews[4].setText(step5Done ? "Wireless ADB Connected • Real Touch Ready" : "Tap here after Pairing to Connect ADB");
+
+        boolean[] doneStates = new boolean[] { step1Done, step2Done, step3Done, step4Done, step5Done };
+        for (int i = 0; i < 5; i++) {
+            if (doneStates[i]) {
+                stepTickViews[i].setText("✓");
+                stepTickViews[i].setBackground(roundBg("#10B981", 16, 1, "#6EE7B7"));
+                stepCardViews[i].setBackground(roundBg("#0D1F38", 18, 1, "#10B981"));
+            } else {
+                stepTickViews[i].setText("→");
+                stepTickViews[i].setBackground(roundBg("#E11D48", 16, 1, "#FDA4AF"));
+                stepCardViews[i].setBackground(roundBg("#0D1B36", 18, 1, "#1D4ED8"));
+            }
         }
 
-        permStatusTxt.setText(
-                "Overlay (பச்சை பாக்ஸ்): " + (hasOvl ? "ON ✅" : "OFF ❌")
-                        + "   |   Accessibility: " + (hasAcc ? "ON ✅" : "OFF ❌")
-        );
+        boolean allDone = step1Done && step2Done && step3Done && step4Done && step5Done;
+        if (allDone) {
+            setupBannerBox.setBackground(roundBg("#059669", 20, 2, "#6EE7B7"));
+            setupBannerTick.setText("✓");
+            setupBannerTick.setTextColor(Color.parseColor("#059669"));
+            setupBannerTitle.setText("Setup Complete!");
+            setupBannerSub.setText("Nura Auto Clicker is ready to use");
+        } else {
+            setupBannerBox.setBackground(roundBg("#1E293B", 20, 1, "#38BDF8"));
+            setupBannerTick.setText("⏳");
+            setupBannerTick.setTextColor(Color.parseColor("#0284C7"));
+            setupBannerTitle.setText("Setup In Progress");
+            setupBannerSub.setText("சிவப்பு '→' உள்ள ஸ்டெப்பைத் தொட்டு ON செய்யவும்");
+        }
+
+        // Test Page Updates
+        if (adbConnected) {
+            testStatusTxt.setText("Wireless ADB: CONNECTED ✅");
+            testStatusTxt.setTextColor(Color.parseColor("#10B981"));
+        } else {
+            testStatusTxt.setText("Wireless ADB: NOT CONNECTED ❌");
+            testStatusTxt.setTextColor(Color.parseColor("#F43F5E"));
+        }
+
+        if (GuideAccessibilityService.orderSpyEnabled) {
+            btnSpyToggle.setText("🔍 ORDER SPY: ON ✅");
+            btnSpyToggle.setBackground(roundBg("#059669", 12, 0, null));
+        } else {
+            btnSpyToggle.setText("🔍 ORDER SPY: OFF");
+            btnSpyToggle.setBackground(roundBg("#334155", 12, 0, null));
+        }
 
         String logs = AdbManager.getAllLogsText();
-        logTextView.setText(logs.isEmpty() ? "Ready. Enable permissions & open Wireless Debugging." : logs);
+        logTextView.setText(logs.isEmpty() ? "Ready." : logs);
     }
 }
