@@ -1,6 +1,7 @@
 package com.nura.wirelesstest;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -43,6 +44,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class AdbManager extends AbsAdbConnectionManager {
 
+    private static final String PREFS_NAME = "NURA_WIRELESS_PREFS";
+    private static final String KEY_HAS_PAIRED = "has_paired_once";
+
     private static AdbManager instance;
     private final Context appContext;
     private PrivateKey mPrivateKey;
@@ -79,6 +83,20 @@ public class AdbManager extends AbsAdbConnectionManager {
             sb.append(LOGS.get(i)).append("\n");
         }
         return sb.toString();
+    }
+
+    public static boolean isPairedOnce(Context ctx) {
+        if (ctx == null) return false;
+        SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_HAS_PAIRED, false);
+    }
+
+    public static void setPairedOnce(Context ctx, boolean val) {
+        if (ctx == null) return;
+        SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        prefs.edit().putBoolean(KEY_HAS_PAIRED, val).apply();
+        LogListener l = logListener;
+        if (l != null) l.onLogUpdated();
     }
 
     public static synchronized AdbManager getInstance(Context ctx) throws Exception {
@@ -195,6 +213,9 @@ public class AdbManager extends AbsAdbConnectionManager {
     public boolean pairDirect(String host, int port, String code) throws Exception {
         log("Pairing to " + host + ":" + port + " (Code: " + code + ")...");
         boolean ok = pair(host, port, code);
+        if (ok) {
+            setPairedOnce(appContext, true);
+        }
         log(ok ? "✅ Pairing Success!" : "❌ Pairing returned false");
         return ok;
     }
@@ -274,6 +295,9 @@ public class AdbManager extends AbsAdbConnectionManager {
         log("Direct Connecting to " + host + ":" + port + "...");
         closePersistentShell();
         boolean ok = connect(host, port);
+        if (ok && isConnected()) {
+            setPairedOnce(appContext, true);
+        }
         log(ok && isConnected() ? "✅ Wireless ADB CONNECTED!" : "❌ Direct connect failed");
         return ok && isConnected();
     }
@@ -290,6 +314,9 @@ public class AdbManager extends AbsAdbConnectionManager {
             }
         } finally {
             releaseMulticastLock(lock);
+        }
+        if (ok && isConnected()) {
+            setPairedOnce(appContext, true);
         }
         log(ok && isConnected() ? "✅ Wireless ADB CONNECTED!" : "❌ Not connected yet");
         return ok && isConnected();
