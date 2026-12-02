@@ -19,7 +19,9 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -30,7 +32,8 @@ public class GuideAccessibilityService extends AccessibilityService {
 
     public static volatile boolean isServiceConnected = false;
     public static volatile boolean guideOverlayEnabled = true;
-    public static volatile boolean orderSpyEnabled = false;
+    public static volatile boolean scanModeEnabled = false;
+    public static volatile boolean autoClickTestEnabled = false;
     public static volatile String selectedBrandKey = PhoneBrandGuide.detectBrandKey();
 
     private static final Pattern CODE_PATTERN = Pattern.compile("\\b(\\d{6})\\b");
@@ -40,6 +43,8 @@ public class GuideAccessibilityService extends AccessibilityService {
     private WindowManager windowManager;
     private LinearLayout overlayView;
     private TextView overlayLabel;
+    private LinearLayout scanPopupView;
+    private TextView scanPopupText;
     private Handler mainHandler;
 
     private final AtomicBoolean isPairingBusy = new AtomicBoolean(false);
@@ -52,7 +57,17 @@ public class GuideAccessibilityService extends AccessibilityService {
     private String lastConnectTarget = "";
     private long lastConnectAttemptMs = 0;
     private long lastScanMs = 0;
-    private long lastSpyLogMs = 0;
+
+    private String lastOrderSignature = "";
+    private long lastOrderCaptureMs = 0;
+    private long lastClickAttemptMs = 0;
+
+    private final Runnable hideScanPopupRunnable = new Runnable() {
+        @Override
+        public void run() {
+            removeScanPopupSafe();
+        }
+    };
 
     @Override
     public void onServiceConnected() {
@@ -60,13 +75,13 @@ public class GuideAccessibilityService extends AccessibilityService {
         isServiceConnected = true;
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         mainHandler = new Handler(Looper.getMainLooper());
-        AdbManager.log("✅ Guide Accessibility Connected");
     }
 
     @Override
     public boolean onUnbind(Intent intent) {
         isServiceConnected = false;
         removeOverlaySafe();
+        removeScanPopupSafe();
         return super.onUnbind(intent);
     }
 
@@ -74,12 +89,14 @@ public class GuideAccessibilityService extends AccessibilityService {
     public void onDestroy() {
         isServiceConnected = false;
         removeOverlaySafe();
+        removeScanPopupSafe();
         super.onDestroy();
     }
 
     @Override
     public void onInterrupt() {
         removeOverlaySafe();
+        removeScanPopupSafe();
     }
 
     @Override
@@ -87,7 +104,7 @@ public class GuideAccessibilityService extends AccessibilityService {
         if (!isServiceConnected) return;
 
         long now = System.currentTimeMillis();
-        if (now - lastScanMs < 180) return;
+        if (now - lastScanMs < 150) return;
         lastScanMs = now;
 
         String myPkg = getPackageName().toLowerCase(Locale.ROOT);
@@ -118,7 +135,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                         }
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
 
         if (roots.isEmpty()) {
@@ -133,17 +150,19 @@ public class GuideAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo r = roots.get(i);
             String pkg = r.getPackageName() != null ? r.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
 
-            // Order Spy Mode (Ola / Uber / Porter / Rapido / Red Taxi)
-            if (orderSpyEnabled && !pkg.contains("settings") && !pkg.contains("systemui")) {
-                if (now - lastSpyLogMs > 1500) {
-                    List<NodeInfoItem> appItems = new ArrayList<NodeInfoItem>();
-                    collectVisibleNodes(r, appItems);
-                    if (trySpyOrderScreen(pkg, appItems)) {
-                        lastSpyLogMs = now;
-                    }
-                }
+            // 1. ஆர்டர் ஸ்கேனிங் (START SCANNING ஆன் ஆக இருந்தால்)
+            if (scanModeEnabled && !pkg.isEmpty()
+                    && !pkg.contains("settings")
+                    && !pkg.contains("systemui")
+                    && !pkg.contains("launcher")
+                    && !pkg.contains("inputmethod")
+                    && !pkg.contains("gboard")) {
+                List<NodeInfoItem> appItems = new ArrayList<NodeInfoItem>();
+                collectVisibleNodes(r, appItems);
+                handleOrderScanAndClick(pkg, appItems, now);
             }
 
+            // 2. Settings Auto-Pair & Green Box Guide
             boolean isSystemOrSettings = pkg.contains("settings")
                     || pkg.contains("vivo")
                     || pkg.contains("iqoo")
@@ -155,16 +174,20 @@ public class GuideAccessibilityService extends AccessibilityService {
 
             if (!isSystemOrSettings) continue;
 
-            List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
-            collectAllTextNodes(r, allItems);
-            if (tryAutoReadPairingDialog(allItems)) {
-                return;
+            if (PhoneBrandGuide.isDeveloperOptionsEnabled(this)) {
+                List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
+                collectAllTextNodes(r, allItems);
+                if (tryAutoReadPairingDialog(allItems)) {
+                    return;
+                }
+                if (pkg.contains("settings") || pkg.contains("miui.securitycenter")) {
+                    tryAutoDirectConnectFromScreen(allItems);
+                }
             }
 
             if (pkg.contains("settings") || pkg.contains("miui.securitycenter")) {
                 inSettings = true;
                 collectVisibleNodes(r, visibleSettingsItems);
-                tryAutoDirectConnectFromScreen(allItems);
             }
         }
 
@@ -181,15 +204,32 @@ public class GuideAccessibilityService extends AccessibilityService {
         }
     }
 
-    private boolean trySpyOrderScreen(String pkg, List<NodeInfoItem> items) {
+    private String friendlyAppName(String pkg) {
+        if (pkg.contains("porter")) return "Porter";
+        if (pkg.contains("ola")) return "Ola";
+        if (pkg.contains("uber")) return "Uber";
+        if (pkg.contains("rapido")) return "Rapido";
+        if (pkg.contains("redtaxi") || pkg.contains("red.taxi")) return "Red Taxi";
+        return pkg;
+    }
+
+    private void handleOrderScanAndClick(String pkg, List<NodeInfoItem> items, long now) {
+        if (items == null || items.isEmpty()) return;
+
         String foundBtnText = null;
         Rect foundBtnBounds = null;
         String foundPrice = null;
+        StringBuilder lettersSb = new StringBuilder();
 
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String t = item.text.trim();
-            String low = t.toLowerCase(Locale.ROOT);
+            if (t.isEmpty()) continue;
+
+            if (lettersSb.length() < 260) {
+                if (lettersSb.length() > 0) lettersSb.append(" | ");
+                lettersSb.append(t);
+            }
 
             if (foundPrice == null) {
                 Matcher pm = PRICE_PATTERN.matcher(t);
@@ -198,14 +238,16 @@ public class GuideAccessibilityService extends AccessibilityService {
                 }
             }
 
+            String low = t.toLowerCase(Locale.ROOT);
             if (foundBtnText == null) {
                 if (low.equals("accept")
                         || low.equals("match")
-                        || low.contains("accept order")
-                        || low.contains("accept ride")
+                        || low.equals("accept order")
+                        || low.equals("accept ride")
                         || low.contains("tap to accept")
                         || low.equals("ஏற்றுக்கொள்")) {
-                    if (item.bounds.width() > 15 && item.bounds.height() > 15) {
+                    if (item.bounds.width() > 15 && item.bounds.height() > 15
+                            && item.bounds.centerX() > 0 && item.bounds.centerY() > 0) {
                         foundBtnText = t;
                         foundBtnBounds = item.bounds;
                     }
@@ -213,13 +255,67 @@ public class GuideAccessibilityService extends AccessibilityService {
             }
         }
 
-        if (foundBtnText != null && foundBtnBounds != null) {
-            AdbManager.log("🔍 SPY [" + pkg + "] Button='" + foundBtnText
-                    + "' at (" + foundBtnBounds.centerX() + "," + foundBtnBounds.centerY() + ")"
-                    + (foundPrice != null ? (" | Fare=" + foundPrice) : ""));
-            return true;
+        String appName = friendlyAppName(pkg);
+        boolean isKnownRideApp = pkg.contains("porter") || pkg.contains("ola")
+                || pkg.contains("uber") || pkg.contains("rapido") || pkg.contains("redtaxi");
+        boolean looksLikeOrder = (foundBtnText != null) || (isKnownRideApp && foundPrice != null);
+
+        if (!looksLikeOrder) return;
+
+        String letters = lettersSb.toString();
+        String sig = appName + "|" + (foundPrice != null ? foundPrice : "") + "|" + (foundBtnText != null ? foundBtnText : "") + "|" + letters;
+
+        if (!sig.equals(lastOrderSignature) || (now - lastOrderCaptureMs > 3000)) {
+            lastOrderSignature = sig;
+            lastOrderCaptureMs = now;
+
+            String timeStr = new SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(new Date());
+            String card = "🕒 " + timeStr + "  |  📱 " + appName + "\n"
+                    + (foundPrice != null ? ("💰 Price: " + foundPrice + "\n") : "")
+                    + (foundBtnText != null
+                        ? ("🔘 Button: \"" + foundBtnText + "\" (" + foundBtnBounds.centerX() + ", " + foundBtnBounds.centerY() + ")\n")
+                        : "🔘 Button: Accept பட்டன் இன்னும் தெரியவில்லை\n")
+                    + "📝 Letters: " + letters;
+
+            AdbManager.addScannedOrder(card);
+
+            String popupMsg = "🔍 Scanned: " + appName
+                    + (foundPrice != null ? (" • " + foundPrice) : "")
+                    + (foundBtnText != null ? (" • [" + foundBtnText + "]") : "");
+            showScanPopup(popupMsg);
         }
-        return false;
+
+        // தனி Auto-Click Test ஆன் ஆக இருந்தால் மட்டும் கிளிக் முயற்சி
+        if (autoClickTestEnabled && foundBtnText != null && foundBtnBounds != null) {
+            if (now - lastClickAttemptMs < 2500) return;
+            lastClickAttemptMs = now;
+
+            final int cx = foundBtnBounds.centerX();
+            final int cy = foundBtnBounds.centerY();
+            final String btnLabel = foundBtnText;
+            final String fApp = appName;
+
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        AdbManager adb = AdbManager.getInstance(GuideAccessibilityService.this);
+                        String method = adb.sendShellTapIfConnected(cx, cy);
+                        if (method != null) {
+                            String okMsg = "✅ Clicked \"" + btnLabel + "\" (" + fApp + ") at (" + cx + "," + cy + ") via " + method;
+                            AdbManager.setLastClickStatus(okMsg);
+                            showScanPopup("✅ CLICKED: " + btnLabel + " (" + method + ")");
+                        } else {
+                            String failMsg = "❌ கிளிக் ஆகல! (" + fApp + ": " + btnLabel + ") — Touch Daemon / ADB Offline";
+                            AdbManager.setLastClickStatus(failMsg);
+                            showScanPopup("❌ Click Offline! (Daemon Stopped)");
+                        }
+                    } catch (Throwable e) {
+                        AdbManager.setLastClickStatus("❌ Click Error: " + e.getMessage());
+                    }
+                }
+            }).start();
+        }
     }
 
     private boolean tryAutoReadPairingDialog(List<NodeInfoItem> items) {
@@ -275,7 +371,6 @@ public class GuideAccessibilityService extends AccessibilityService {
         final int finalPort = foundPort;
         final String finalCode = foundCode;
 
-        AdbManager.log("🔍 Pairing Code: " + finalCode + " at " + finalIp + ":" + finalPort);
         showToast("⚡ Code " + finalCode + " எடுத்தாச்சு! Pairing...");
 
         new Thread(new Runnable() {
@@ -295,8 +390,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                     } else {
                         showToast("❌ Pair ஆகல! மீண்டும் முயற்சிக்கவும்.");
                     }
-                } catch (final Exception e) {
-                    AdbManager.log("❌ Pair Error: " + e.getMessage());
+                } catch (Throwable e) {
                     showToast("❌ Error: " + e.getMessage());
                 } finally {
                     isPairingBusy.set(false);
@@ -312,7 +406,7 @@ public class GuideAccessibilityService extends AccessibilityService {
 
         try {
             if (AdbManager.getInstance(this).isConnected()) return;
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
 
         StringBuilder sb = new StringBuilder();
         String connectIp = null;
@@ -366,8 +460,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                                 showToast("✅ Connected (" + fIp + ":" + fPort + ")! ஆப்புக்கு வாருங்கள்!");
                             }
                         }
-                    } catch (Exception e) {
-                        AdbManager.log("Direct Connect Error: " + e.getMessage());
+                    } catch (Throwable ignored) {
                     } finally {
                         isConnectingBusy.set(false);
                     }
@@ -384,7 +477,6 @@ public class GuideAccessibilityService extends AccessibilityService {
         String screenTxt = full.toString();
         String brand = selectedBrandKey;
 
-        // 1. Pair device with pairing code
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -392,7 +484,6 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 இதைத் தொடுங்க (Code வரும்)");
             }
         }
-        // 2. Wireless debugging
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -400,7 +491,6 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 Wireless Debugging ON பண்ணி உள்ளே போங்க");
             }
         }
-        // 3. Brand-specific Developer Options unlock items
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -417,7 +507,6 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 உள்ளே போய் Build Number 7 முறை தொடுங்க");
             }
         }
-        // 4. Brand-specific Security toggles inside Developer Options
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -425,7 +514,6 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 Touch-க்காக இதை ON பண்ணுங்க");
             }
         }
-        // 5. Developer options / Additional settings / System management menus
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -439,12 +527,80 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 இதற்குள் Developer Options இருக்கு");
             }
         }
-        // 6. Scroll guidance inside Developer options
-        if (screenTxt.contains("usb debugging") || screenTxt.contains("stay awake") || screenTxt.contains("oem unlocking") || screenTxt.contains("take bug report")) {
+        if (screenTxt.contains("usb debugging") || screenTxt.contains("stay awake") || screenTxt.contains("oem unlocking")) {
             Rect topBanner = new Rect(60, 140, 880, 230);
             return new HighlightTarget(topBanner, "⬇️ கீழே Scroll பண்ணி 'Wireless debugging' தேடுங்க!");
         }
         return null;
+    }
+
+    private void showScanPopup(final String msg) {
+        if (mainHandler == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            showToast(msg);
+            return;
+        }
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (windowManager == null) return;
+                    if (scanPopupView == null) {
+                        scanPopupView = new LinearLayout(GuideAccessibilityService.this);
+                        GradientDrawable bg = new GradientDrawable();
+                        bg.setColor(Color.parseColor("#E6064E3B"));
+                        bg.setStroke(4, Color.parseColor("#10B981"));
+                        bg.setCornerRadius(24f);
+                        scanPopupView.setBackground(bg);
+                        scanPopupView.setPadding(24, 14, 24, 14);
+
+                        scanPopupText = new TextView(GuideAccessibilityService.this);
+                        scanPopupText.setTextColor(Color.WHITE);
+                        scanPopupText.setTextSize(13f);
+                        scanPopupView.addView(scanPopupText);
+                    }
+                    scanPopupText.setText(msg);
+
+                    int type = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                            : WindowManager.LayoutParams.TYPE_PHONE;
+                    int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+
+                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            WindowManager.LayoutParams.WRAP_CONTENT,
+                            type,
+                            flags,
+                            PixelFormat.TRANSLUCENT
+                    );
+                    lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                    lp.y = 110;
+
+                    if (scanPopupView.getParent() == null) {
+                        windowManager.addView(scanPopupView, lp);
+                    } else {
+                        windowManager.updateViewLayout(scanPopupView, lp);
+                    }
+                    mainHandler.removeCallbacks(hideScanPopupRunnable);
+                    mainHandler.postDelayed(hideScanPopupRunnable, 3200);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private void removeScanPopupSafe() {
+        if (mainHandler == null) return;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (scanPopupView != null && scanPopupView.getParent() != null && windowManager != null) {
+                        windowManager.removeView(scanPopupView);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     private void showHighlightBox(final Rect bounds, final String hintText) {
@@ -506,7 +662,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                     } else {
                         windowManager.updateViewLayout(overlayView, lp);
                     }
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
         });
     }
@@ -520,7 +676,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                     if (overlayView != null && overlayView.getParent() != null && windowManager != null) {
                         windowManager.removeView(overlayView);
                     }
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
         });
     }
@@ -536,7 +692,7 @@ public class GuideAccessibilityService extends AccessibilityService {
             if (node.getContentDescription() != null && node.getContentDescription().length() > 0) {
                 out.add(new NodeInfoItem(node.getContentDescription().toString(), r));
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
 
         for (int i = 0; i < node.getChildCount(); i++) {
             collectAllTextNodes(node.getChild(i), out);
@@ -556,7 +712,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                     out.add(new NodeInfoItem(node.getContentDescription().toString(), r));
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
 
         for (int i = 0; i < node.getChildCount(); i++) {
             collectVisibleNodes(node.getChild(i), out);
