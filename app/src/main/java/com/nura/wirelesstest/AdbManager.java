@@ -16,14 +16,19 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PrintWriter;
 import java.math.BigInteger;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -59,22 +64,30 @@ public class AdbManager extends AbsAdbConnectionManager {
     }
 
     private static final List<String> LOGS = new CopyOnWriteArrayList<String>();
+    private static final List<String> SCANNED_ITEMS = new CopyOnWriteArrayList<String>();
+    private static volatile String lastClickStatus = "⏳ ஆர்டர் பட்டனுக்காகக் காத்திருக்கிறது...";
     private static volatile LogListener logListener;
 
     public static void setLogListener(LogListener listener) {
         logListener = listener;
     }
 
+    private static void notifyUi() {
+        LogListener l = logListener;
+        if (l != null) {
+            try {
+                l.onLogUpdated();
+            } catch (Throwable ignored) {}
+        }
+    }
+
     public static void log(String msg) {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
         LOGS.add("[" + time + "] " + msg);
-        while (LOGS.size() > 60) {
+        while (LOGS.size() > 50) {
             LOGS.remove(0);
         }
-        LogListener l = logListener;
-        if (l != null) {
-            l.onLogUpdated();
-        }
+        notifyUi();
     }
 
     public static String getAllLogsText() {
@@ -83,6 +96,33 @@ public class AdbManager extends AbsAdbConnectionManager {
             sb.append(LOGS.get(i)).append("\n");
         }
         return sb.toString();
+    }
+
+    public static void addScannedOrder(String cardText) {
+        if (cardText == null || cardText.trim().isEmpty()) return;
+        SCANNED_ITEMS.add(0, cardText.trim());
+        while (SCANNED_ITEMS.size() > 15) {
+            SCANNED_ITEMS.remove(SCANNED_ITEMS.size() - 1);
+        }
+        notifyUi();
+    }
+
+    public static List<String> getScannedOrders() {
+        return SCANNED_ITEMS;
+    }
+
+    public static void clearScannedOrders() {
+        SCANNED_ITEMS.clear();
+        notifyUi();
+    }
+
+    public static String getLastClickStatus() {
+        return lastClickStatus;
+    }
+
+    public static void setLastClickStatus(String status) {
+        lastClickStatus = status;
+        notifyUi();
     }
 
     public static boolean isPairedOnce(Context ctx) {
@@ -95,8 +135,7 @@ public class AdbManager extends AbsAdbConnectionManager {
         if (ctx == null) return;
         SharedPreferences prefs = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         prefs.edit().putBoolean(KEY_HAS_PAIRED, val).apply();
-        LogListener l = logListener;
-        if (l != null) l.onLogUpdated();
+        notifyUi();
     }
 
     public static synchronized AdbManager getInstance(Context ctx) throws Exception {
@@ -125,7 +164,7 @@ public class AdbManager extends AbsAdbConnectionManager {
                 CertificateFactory cf = CertificateFactory.getInstance("X.509");
                 mCertificate = cf.generateCertificate(new ByteArrayInputStream(certBytes));
                 return;
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
 
         KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
@@ -198,7 +237,7 @@ public class AdbManager extends AbsAdbConnectionManager {
                 lock.acquire();
                 return lock;
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         return null;
     }
 
@@ -207,21 +246,25 @@ public class AdbManager extends AbsAdbConnectionManager {
             if (lock != null && lock.isHeld()) {
                 lock.release();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     public boolean pairDirect(String host, int port, String code) throws Exception {
-        log("Pairing to " + host + ":" + port + " (Code: " + code + ")...");
+        if (!PhoneBrandGuide.isDeveloperOptionsEnabled(appContext)) {
+            return false;
+        }
+        log("Pairing to " + host + ":" + port);
         boolean ok = pair(host, port, code);
         if (ok) {
             setPairedOnce(appContext, true);
         }
-        log(ok ? "✅ Pairing Success!" : "❌ Pairing returned false");
         return ok;
     }
 
     public boolean discoverAndPair(String code) throws Exception {
-        log("Searching mDNS pairing port...");
+        if (!PhoneBrandGuide.isDeveloperOptionsEnabled(appContext)) {
+            throw new Exception("Developer Options is OFF");
+        }
         WifiManager.MulticastLock lock = acquireMulticastLock();
         final AtomicReference<String> hostRef = new AtomicReference<String>(null);
         final AtomicInteger portRef = new AtomicInteger(-1);
@@ -255,7 +298,7 @@ public class AdbManager extends AbsAdbConnectionManager {
                             }
                         }
                     });
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
 
             @Override
@@ -273,96 +316,180 @@ public class AdbManager extends AbsAdbConnectionManager {
             public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
         };
 
-        nsd.discoverServices("_adb-tls-pairing._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
         try {
+            nsd.discoverServices("_adb-tls-pairing._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
             latch.await(7, TimeUnit.SECONDS);
         } finally {
             try {
                 nsd.stopServiceDiscovery(listener);
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             releaseMulticastLock(lock);
         }
 
         String host = hostRef.get();
         int port = portRef.get();
         if (host == null || port <= 0) {
-            throw new Exception("Pairing mDNS port not found. Keep Pairing Dialog open!");
+            throw new Exception("Pairing port not found");
         }
         return pairDirect(host, port, code);
     }
 
-    public synchronized boolean connectDirect(String host, int port) throws Exception {
-        log("Direct Connecting to " + host + ":" + port + "...");
-        closePersistentShell();
-        boolean ok = connect(host, port);
-        if (ok && isConnected()) {
-            setPairedOnce(appContext, true);
+    public synchronized boolean connectDirect(String host, int port) {
+        if (!PhoneBrandGuide.isDeveloperOptionsEnabled(appContext)) {
+            return false;
         }
-        log(ok && isConnected() ? "✅ Wireless ADB CONNECTED!" : "❌ Direct connect failed");
-        return ok && isConnected();
+        try {
+            closePersistentShell();
+            boolean ok = connect(host, port);
+            if (ok && isConnected()) {
+                setPairedOnce(appContext, true);
+                launchTouchDaemonSafe();
+                return true;
+            }
+        } catch (Throwable e) {
+            log("Direct connect err: " + e.getMessage());
+        }
+        return false;
     }
 
-    public synchronized boolean connectAutoTls() throws Exception {
-        log("Connecting Wireless ADB (mDNS)...");
+    public synchronized boolean connectAutoTls() {
+        if (!PhoneBrandGuide.isDeveloperOptionsEnabled(appContext)) {
+            return false;
+        }
         closePersistentShell();
         WifiManager.MulticastLock lock = acquireMulticastLock();
         boolean ok = false;
         try {
-            ok = connectTls(appContext, 10000);
+            ok = connectTls(appContext, 8000);
             if (!ok) {
-                ok = autoConnect(appContext, 10000);
+                ok = autoConnect(appContext, 8000);
             }
+        } catch (Throwable e) {
+            log("Connect err: " + e.getMessage());
         } finally {
             releaseMulticastLock(lock);
         }
         if (ok && isConnected()) {
             setPairedOnce(appContext, true);
+            launchTouchDaemonSafe();
+            return true;
         }
-        log(ok && isConnected() ? "✅ Wireless ADB CONNECTED!" : "❌ Not connected yet");
-        return ok && isConnected();
+        return false;
     }
 
-    public synchronized String runShellCommand(String cmd) throws Exception {
-        if (!isConnected()) {
-            connectAutoTls();
-        }
-        AdbStream stream = openStream("shell:");
-        OutputStream out = stream.openOutputStream();
-        InputStream in = stream.openInputStream();
-        String fullCmd = cmd + "\nexit\n";
-        out.write(fullCmd.getBytes("UTF-8"));
-        out.flush();
+    // ==================== DETACHED TOUCH DAEMON (SURVIVES DEV OPTIONS OFF IF ALLOWED) ====================
 
-        StringBuilder sb = new StringBuilder();
-        byte[] buf = new byte[1024];
-        int n;
-        while ((n = in.read(buf)) != -1) {
-            sb.append(new String(buf, 0, n, "UTF-8"));
-        }
+    public void launchTouchDaemonSafe() {
         try {
-            stream.close();
-        } catch (Exception ignored) {}
-        return sb.toString().trim();
+            if (isTouchDaemonAlive()) return;
+            String apkPath = appContext.getPackageCodePath();
+            String cmd = "(nohup app_process -Djava.class.path=" + apkPath
+                    + " /system/bin com.nura.wirelesstest.ShellTouchServer </dev/null >/dev/null 2>&1 &)\n";
+            AdbStream stream = openStream("shell:");
+            OutputStream out = stream.openOutputStream();
+            out.write(cmd.getBytes("UTF-8"));
+            out.write("exit\n".getBytes("UTF-8"));
+            out.flush();
+            Thread.sleep(350);
+            try {
+                stream.close();
+            } catch (Throwable ignored) {}
+            notifyUi();
+        } catch (Throwable ignored) {}
     }
 
-    public synchronized void sendHardwareTap(int x, int y) throws Exception {
-        if (!isConnected()) {
-            connectAutoTls();
-        }
+    public static boolean isTouchDaemonAlive() {
+        Socket s = null;
         try {
+            s = new Socket();
+            s.connect(new InetSocketAddress("127.0.0.1", ShellTouchServer.PORT), 300);
+            s.setSoTimeout(400);
+            PrintWriter pw = new PrintWriter(s.getOutputStream(), true);
+            BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            pw.println("PING");
+            String reply = br.readLine();
+            return "PONG".equals(reply != null ? reply.trim() : "");
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            try {
+                if (s != null) s.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static String sendDaemonTap(int x, int y) {
+        Socket s = null;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress("127.0.0.1", ShellTouchServer.PORT), 350);
+            s.setSoTimeout(1000);
+            PrintWriter pw = new PrintWriter(s.getOutputStream(), true);
+            BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            pw.println("TAP " + x + " " + y);
+            String reply = br.readLine();
+            if (reply != null && reply.startsWith("OK")) {
+                return reply.trim();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (s != null) s.close();
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    public synchronized String sendShellTapIfConnected(int x, int y) {
+        String daemonRes = sendDaemonTap(x, y);
+        if (daemonRes != null) {
+            return "Touch Daemon (" + daemonRes + ")";
+        }
+
+        if (!PhoneBrandGuide.isDeveloperOptionsEnabled(appContext)) {
+            return null;
+        }
+
+        try {
+            if (!isConnected()) {
+                connectAutoTls();
+            }
+            if (!isConnected()) return null;
+
             ensurePersistentShell();
             String cmd = "input tap " + x + " " + y + "\n";
             persistentShellOut.write(cmd.getBytes("UTF-8"));
             persistentShellOut.flush();
-            log("👆 Shell Tap Sent: (" + x + ", " + y + ")");
-        } catch (Exception e) {
+            return "Wireless ADB";
+        } catch (Throwable e) {
             closePersistentShell();
-            ensurePersistentShell();
-            String cmd = "input tap " + x + " " + y + "\n";
-            persistentShellOut.write(cmd.getBytes("UTF-8"));
-            persistentShellOut.flush();
-            log("👆 Shell Tap Sent (Retry): (" + x + ", " + y + ")");
+            try {
+                if (isConnected()) {
+                    ensurePersistentShell();
+                    String cmd = "input tap " + x + " " + y + "\n";
+                    persistentShellOut.write(cmd.getBytes("UTF-8"));
+                    persistentShellOut.flush();
+                    return "Wireless ADB";
+                }
+            } catch (Throwable ignored) {}
         }
+        return null;
+    }
+
+    public synchronized void turnOffDeveloperOptionsViaShell() {
+        try {
+            if (!isConnected()) return;
+            launchTouchDaemonSafe();
+            AdbStream stream = openStream("shell:");
+            OutputStream out = stream.openOutputStream();
+            out.write("settings put global development_settings_enabled 0\nexit\n".getBytes("UTF-8"));
+            out.flush();
+            Thread.sleep(250);
+            try {
+                stream.close();
+            } catch (Throwable ignored) {}
+            notifyUi();
+        } catch (Throwable ignored) {}
     }
 
     private void ensurePersistentShell() throws Exception {
@@ -375,10 +502,10 @@ public class AdbManager extends AbsAdbConnectionManager {
     private void closePersistentShell() {
         try {
             if (persistentShellOut != null) persistentShellOut.close();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         try {
             if (persistentShellStream != null) persistentShellStream.close();
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
         persistentShellOut = null;
         persistentShellStream = null;
     }
