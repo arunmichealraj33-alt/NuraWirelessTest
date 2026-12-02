@@ -20,7 +20,6 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
-import java.net.InetAddress;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -182,14 +181,11 @@ public class AdbManager extends AbsAdbConnectionManager {
         final AtomicInteger portRef = new AtomicInteger(-1);
         final CountDownLatch latch = new CountDownLatch(1);
 
-        AdbMdns mdns = new AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_PAIRING, new AdbMdns.OnAdbDaemonDiscoveredListener() {
-            @Override
-            public void onPortFound(InetAddress hostAddress, int port) {
-                if (hostAddress != null && port > 0) {
-                    hostRef.set(hostAddress.getHostAddress());
-                    portRef.set(port);
-                    latch.countDown();
-                }
+        AdbMdns mdns = new AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_PAIRING, (hostAddress, port) -> {
+            if (hostAddress != null && port > 0) {
+                hostRef.set(hostAddress.getHostAddress());
+                portRef.set(port);
+                latch.countDown();
             }
         });
         mdns.start();
@@ -264,7 +260,7 @@ public class AdbManager extends AbsAdbConnectionManager {
     }
 
     private void ensurePersistentShell() throws Exception {
-        if (persistentShellStream == null || persistentShellStream.isClosed() || persistentShellOut == null) {
+        if (persistentShellStream == null || persistentShellOut == null) {
             persistentShellStream = openStream("shell:");
             persistentShellOut = persistentShellStream.openOutputStream();
         }
