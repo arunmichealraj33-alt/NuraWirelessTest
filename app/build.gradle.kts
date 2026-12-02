@@ -6,17 +6,32 @@ android {
     namespace = "com.nura.wirelesstest"
     compileSdk = 34
 
+    signingConfigs {
+        create("releaseSign") {
+            storeFile = rootProject.file("keystore/test_permanent.keystore")
+            storePassword = "android"
+            keyAlias = "nuratestkey"
+            keyPassword = "android"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.nura.wirelesstest"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            isShrinkResources = false
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("releaseSign")
         }
         debug {
             isDebuggable = true
@@ -29,6 +44,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf(
                 "META-INF/INDEX.LIST",
