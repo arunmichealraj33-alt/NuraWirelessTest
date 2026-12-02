@@ -22,6 +22,7 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,8 +39,16 @@ public class GuideAccessibilityService extends AccessibilityService {
     private TextView overlayLabel;
     private Handler mainHandler;
 
-    private String lastTriedPairKey = "";
+    private final AtomicBoolean isPairingBusy = new AtomicBoolean(false);
+    private final AtomicBoolean isConnectingBusy = new AtomicBoolean(false);
+
+    private String lastTriedCode = "";
     private long lastPairAttemptMs = 0;
+    private volatile int lastPairingPort = -1;
+    private volatile boolean hasPairedOnce = false;
+
+    private String lastConnectTarget = "";
+    private long lastConnectAttemptMs = 0;
     private long lastScanMs = 0;
 
     @Override
@@ -75,13 +84,18 @@ public class GuideAccessibilityService extends AccessibilityService {
         if (!isServiceConnected) return;
 
         long now = System.currentTimeMillis();
-        if (now - lastScanMs < 150) return;
+        if (now - lastScanMs < 180) return;
         lastScanMs = now;
 
+        String myPkg = getPackageName().toLowerCase(Locale.ROOT);
         List<AccessibilityNodeInfo> roots = new ArrayList<AccessibilityNodeInfo>();
+
         AccessibilityNodeInfo activeRoot = getRootInActiveWindow();
         if (activeRoot != null) {
-            roots.add(activeRoot);
+            String pkg = activeRoot.getPackageName() != null ? activeRoot.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
+            if (!pkg.equals(myPkg)) {
+                roots.add(activeRoot);
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -92,8 +106,11 @@ public class GuideAccessibilityService extends AccessibilityService {
                         AccessibilityWindowInfo win = windows.get(w);
                         if (win != null) {
                             AccessibilityNodeInfo r = win.getRoot();
-                            if (r != null && !roots.contains(r)) {
-                                roots.add(r);
+                            if (r != null) {
+                                String pkg = r.getPackageName() != null ? r.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
+                                if (!pkg.equals(myPkg) && !roots.contains(r)) {
+                                    roots.add(r);
+                                }
                             }
                         }
                     }
@@ -101,26 +118,39 @@ public class GuideAccessibilityService extends AccessibilityService {
             } catch (Exception ignored) {}
         }
 
-        if (roots.isEmpty()) return;
-
-        // 1. எல்லா விண்டோக்களிலும் "Pair with device" (6-நம்பர் கோட்) வந்துள்ளதா என முதலில் தேடுதல்
-        for (int i = 0; i < roots.size(); i++) {
-            List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
-            collectAllTextNodes(roots.get(i), allItems);
-            if (tryAutoReadPairingDialog(allItems)) {
-                return;
-            }
+        if (roots.isEmpty()) {
+            removeOverlaySafe();
+            return;
         }
 
-        // 2. Settings திரையில் இருந்தால் மட்டும் பச்சை வழிகாட்டி பாக்ஸ் காட்டுதல்
+        // 1. Settings / System விண்டோக்களில் மட்டும் "Pair with device" (6-digit) தேடுதல்
         boolean inSettings = false;
-        List<NodeInfoItem> visibleItems = new ArrayList<NodeInfoItem>();
+        List<NodeInfoItem> visibleSettingsItems = new ArrayList<NodeInfoItem>();
+
         for (int i = 0; i < roots.size(); i++) {
             AccessibilityNodeInfo r = roots.get(i);
             String pkg = r.getPackageName() != null ? r.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
+            boolean isSystemOrSettings = pkg.contains("settings")
+                    || pkg.contains("vivo")
+                    || pkg.contains("iqoo")
+                    || pkg.contains("miui")
+                    || pkg.contains("coloros")
+                    || pkg.contains("oplus")
+                    || pkg.contains("samsung")
+                    || pkg.equals("android");
+
+            if (!isSystemOrSettings) continue;
+
+            List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
+            collectAllTextNodes(r, allItems);
+            if (tryAutoReadPairingDialog(allItems)) {
+                return;
+            }
+
             if (pkg.contains("settings") || pkg.contains("miui.securitycenter")) {
                 inSettings = true;
-                collectVisibleNodes(r, visibleItems);
+                collectVisibleNodes(r, visibleSettingsItems);
+                tryAutoDirectConnectFromScreen(allItems);
             }
         }
 
@@ -129,7 +159,7 @@ public class GuideAccessibilityService extends AccessibilityService {
             return;
         }
 
-        HighlightTarget target = findBestHighlightTarget(visibleItems);
+        HighlightTarget target = findBestHighlightTarget(visibleSettingsItems);
         if (target != null) {
             showHighlightBox(target.bounds, target.hintText);
         } else {
@@ -169,69 +199,124 @@ public class GuideAccessibilityService extends AccessibilityService {
                 || lowerAll.contains("pair with device")
                 || lowerAll.contains("wi-fi pairing");
 
-        if (isPairDialog && foundCode != null) {
-            final String pairKey = foundCode + "@" + (foundIp != null ? foundIp + ":" + foundPort : "mdns");
-            long now = System.currentTimeMillis();
-            if (pairKey.equals(lastTriedPairKey) && (now - lastPairAttemptMs < 7000)) {
-                return true;
+        if (!isPairDialog || foundCode == null || foundIp == null || foundPort <= 0) {
+            return false;
+        }
+
+        long now = System.currentTimeMillis();
+        if (foundCode.equals(lastTriedCode) && (now - lastPairAttemptMs < 30000)) {
+            return true;
+        }
+        if (!isPairingBusy.compareAndSet(false, true)) {
+            return true;
+        }
+
+        lastTriedCode = foundCode;
+        lastPairAttemptMs = now;
+        lastPairingPort = foundPort;
+        removeOverlaySafe();
+
+        final String finalIp = foundIp;
+        final int finalPort = foundPort;
+        final String finalCode = foundCode;
+
+        AdbManager.log("🔍 Pairing Code: " + finalCode + " at " + finalIp + ":" + finalPort);
+        showToast("⚡ Code " + finalCode + " எடுத்தாச்சு! Pairing...");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    AdbManager adb = AdbManager.getInstance(GuideAccessibilityService.this);
+                    boolean paired = adb.pairDirect(finalIp, finalPort, finalCode);
+                    if (paired) {
+                        hasPairedOnce = true;
+                        PairingReceiver.cancelNotification(GuideAccessibilityService.this);
+                        showToast("✅ Paired! Connecting...");
+                        Thread.sleep(700);
+                        boolean connected = adb.connectAutoTls();
+                        if (connected) {
+                            showToast("✅ Wireless ADB CONNECTED! ஆப்புக்கு வாருங்கள்!");
+                        }
+                    } else {
+                        showToast("❌ Pair ஆகல! மீண்டும் முயற்சிக்கவும்.");
+                    }
+                } catch (final Exception e) {
+                    AdbManager.log("❌ Pair Error: " + e.getMessage());
+                    showToast("❌ Error: " + e.getMessage());
+                } finally {
+                    isPairingBusy.set(false);
+                }
             }
-            lastTriedPairKey = pairKey;
-            lastPairAttemptMs = now;
+        }).start();
 
-            removeOverlaySafe();
+        return true;
+    }
 
-            final String finalIp = foundIp;
-            final int finalPort = foundPort;
-            final String finalCode = foundCode;
+    private void tryAutoDirectConnectFromScreen(List<NodeInfoItem> items) {
+        if (!hasPairedOnce || isPairingBusy.get() || isConnectingBusy.get()) return;
 
-            AdbManager.log("🔍 Auto-detected Code: " + finalCode
-                    + (finalIp != null ? (" at " + finalIp + ":" + finalPort) : " (mDNS)"));
-            showToast("⚡ Code " + finalCode + " எடுத்தாச்சு! Auto-Pairing...");
+        try {
+            if (AdbManager.getInstance(this).isConnected()) return;
+        } catch (Exception ignored) {}
 
+        StringBuilder sb = new StringBuilder();
+        String connectIp = null;
+        int connectPort = -1;
+
+        for (int i = 0; i < items.size(); i++) {
+            String t = items.get(i).text;
+            sb.append(t.toLowerCase(Locale.ROOT)).append(" ");
+            Matcher ipM = IP_PORT_PATTERN.matcher(t);
+            if (ipM.find()) {
+                try {
+                    int p = Integer.parseInt(ipM.group(2));
+                    if (p > 0 && p != lastPairingPort) {
+                        connectIp = ipM.group(1);
+                        connectPort = p;
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+
+        String screenLow = sb.toString();
+        if (!screenLow.contains("wireless debugging") || !screenLow.contains("ip address")) {
+            return;
+        }
+
+        if (connectIp != null && connectPort > 0) {
+            final String targetKey = connectIp + ":" + connectPort;
+            long now = System.currentTimeMillis();
+            if (targetKey.equals(lastConnectTarget) && (now - lastConnectAttemptMs < 5000)) {
+                return;
+            }
+            if (!isConnectingBusy.compareAndSet(false, true)) {
+                return;
+            }
+            lastConnectTarget = targetKey;
+            lastConnectAttemptMs = now;
+
+            final String fIp = connectIp;
+            final int fPort = connectPort;
             new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
                         AdbManager adb = AdbManager.getInstance(GuideAccessibilityService.this);
-                        boolean paired = false;
-                        if (finalIp != null && finalPort > 0) {
-                            try {
-                                paired = adb.pairDirect(finalIp, finalPort, finalCode);
-                            } catch (Exception e) {
-                                AdbManager.log("Direct IP failed: " + e.getMessage());
-                            }
-                            if (!paired) {
-                                try {
-                                    paired = adb.pairDirect("127.0.0.1", finalPort, finalCode);
-                                } catch (Exception e) {
-                                    AdbManager.log("Localhost failed: " + e.getMessage());
-                                }
+                        if (!adb.isConnected()) {
+                            boolean ok = adb.connectDirect(fIp, fPort);
+                            if (ok) {
+                                showToast("✅ Connected (" + fIp + ":" + fPort + ")! ஆப்புக்கு வாருங்கள்!");
                             }
                         }
-                        if (!paired) {
-                            paired = adb.discoverAndPair(finalCode);
-                        }
-                        if (paired) {
-                            Thread.sleep(500);
-                            boolean connected = adb.connectAutoTls();
-                            if (connected) {
-                                showToast("✅ Auto-Paired & Connected! Nura ஆப்புக்கு வாருங்கள்!");
-                            } else {
-                                showToast("✅ Paired! App-ல் CONNECT அழுத்துங்க.");
-                            }
-                        } else {
-                            showToast("❌ Pair ஆகல! Notification-ல் டைப் செய்யவும்.");
-                        }
-                    } catch (final Exception e) {
-                        AdbManager.log("❌ Auto-Pair Error: " + e.getMessage());
-                        showToast("❌ Error: " + e.getMessage());
+                    } catch (Exception e) {
+                        AdbManager.log("Direct Connect Error: " + e.getMessage());
+                    } finally {
+                        isConnectingBusy.set(false);
                     }
                 }
             }).start();
-
-            return true;
         }
-        return false;
     }
 
     private HighlightTarget findBestHighlightTarget(List<NodeInfoItem> items) {
@@ -257,7 +342,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 Wireless Debugging ON பண்ணி உள்ளே போங்க");
             }
         }
-        // Priority 3: Build number / Software info (Developer options unlock)
+        // Priority 3: Build number / Software info
         for (int i = 0; i < items.size(); i++) {
             NodeInfoItem item = items.get(i);
             String low = item.text.toLowerCase(Locale.ROOT);
@@ -281,7 +366,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                 return new HighlightTarget(item.bounds, "👆 உள்ளே போங்க");
             }
         }
-        // Priority 6: Inside Developer options, tell user to scroll down
+        // Priority 6: Inside Developer options scroll hint
         if (screenTxt.contains("usb debugging") || screenTxt.contains("stay awake") || screenTxt.contains("oem unlocking") || screenTxt.contains("take bug report")) {
             Rect topBanner = new Rect(60, 140, 880, 230);
             return new HighlightTarget(topBanner, "⬇️ கீழே Scroll பண்ணி 'Wireless debugging' தேடுங்க!");
