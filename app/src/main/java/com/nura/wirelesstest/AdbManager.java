@@ -3,6 +3,7 @@ package com.nura.wirelesstest;
 import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import androidx.annotation.NonNull;
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
@@ -170,6 +171,27 @@ public class AdbManager extends AbsAdbConnectionManager {
         return "NuraWirelessTest";
     }
 
+    private WifiManager.MulticastLock acquireMulticastLock() {
+        try {
+            WifiManager wm = (WifiManager) appContext.getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                WifiManager.MulticastLock lock = wm.createMulticastLock("nura_adb_mdns");
+                lock.setReferenceCounted(false);
+                lock.acquire();
+                return lock;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private void releaseMulticastLock(WifiManager.MulticastLock lock) {
+        try {
+            if (lock != null && lock.isHeld()) {
+                lock.release();
+            }
+        } catch (Exception ignored) {}
+    }
+
     public boolean pairDirect(String host, int port, String code) throws Exception {
         log("Pairing to " + host + ":" + port + " (Code: " + code + ")...");
         boolean ok = pair(host, port, code);
@@ -179,12 +201,14 @@ public class AdbManager extends AbsAdbConnectionManager {
 
     public boolean discoverAndPair(String code) throws Exception {
         log("Searching mDNS pairing port...");
+        WifiManager.MulticastLock lock = acquireMulticastLock();
         final AtomicReference<String> hostRef = new AtomicReference<String>(null);
         final AtomicInteger portRef = new AtomicInteger(-1);
         final CountDownLatch latch = new CountDownLatch(1);
 
         final NsdManager nsd = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
         if (nsd == null) {
+            releaseMulticastLock(lock);
             throw new Exception("NsdManager unavailable");
         }
 
@@ -230,11 +254,12 @@ public class AdbManager extends AbsAdbConnectionManager {
 
         nsd.discoverServices("_adb-tls-pairing._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
         try {
-            latch.await(6, TimeUnit.SECONDS);
+            latch.await(7, TimeUnit.SECONDS);
         } finally {
             try {
                 nsd.stopServiceDiscovery(listener);
             } catch (Exception ignored) {}
+            releaseMulticastLock(lock);
         }
 
         String host = hostRef.get();
@@ -245,12 +270,26 @@ public class AdbManager extends AbsAdbConnectionManager {
         return pairDirect(host, port, code);
     }
 
-    public boolean connectAutoTls() throws Exception {
-        log("Connecting Wireless ADB (autoConnect)...");
+    public synchronized boolean connectDirect(String host, int port) throws Exception {
+        log("Direct Connecting to " + host + ":" + port + "...");
         closePersistentShell();
-        boolean ok = autoConnect(appContext, 6000);
-        if (!ok) {
-            ok = connectTls(appContext, 6000);
+        boolean ok = connect(host, port);
+        log(ok && isConnected() ? "✅ Wireless ADB CONNECTED!" : "❌ Direct connect failed");
+        return ok && isConnected();
+    }
+
+    public synchronized boolean connectAutoTls() throws Exception {
+        log("Connecting Wireless ADB (mDNS)...");
+        closePersistentShell();
+        WifiManager.MulticastLock lock = acquireMulticastLock();
+        boolean ok = false;
+        try {
+            ok = connectTls(appContext, 10000);
+            if (!ok) {
+                ok = autoConnect(appContext, 10000);
+            }
+        } finally {
+            releaseMulticastLock(lock);
         }
         log(ok && isConnected() ? "✅ Wireless ADB CONNECTED!" : "❌ Not connected yet");
         return ok && isConnected();
