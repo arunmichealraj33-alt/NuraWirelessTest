@@ -1,10 +1,11 @@
 package com.nura.wirelesstest;
 
 import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
 import androidx.annotation.NonNull;
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
-import io.github.muntashirakon.adb.AdbMdns;
 import io.github.muntashirakon.adb.AdbStream;
 import org.bouncycastle.asn1.x500.X500Name;
 import org.bouncycastle.cert.X509CertificateHolder;
@@ -20,6 +21,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.net.InetAddress;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -181,19 +183,57 @@ public class AdbManager extends AbsAdbConnectionManager {
         final AtomicInteger portRef = new AtomicInteger(-1);
         final CountDownLatch latch = new CountDownLatch(1);
 
-        AdbMdns mdns = new AdbMdns(appContext, AdbMdns.SERVICE_TYPE_TLS_PAIRING, (hostAddress, port) -> {
-            if (hostAddress != null && port > 0) {
-                hostRef.set(hostAddress.getHostAddress());
-                portRef.set(port);
+        final NsdManager nsd = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
+        if (nsd == null) {
+            throw new Exception("NsdManager unavailable");
+        }
+
+        NsdManager.DiscoveryListener listener = new NsdManager.DiscoveryListener() {
+            @Override
+            public void onDiscoveryStarted(String regType) {}
+
+            @Override
+            public void onServiceFound(NsdServiceInfo serviceInfo) {
+                try {
+                    nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                        @Override
+                        public void onResolveFailed(NsdServiceInfo info, int errorCode) {}
+
+                        @Override
+                        public void onServiceResolved(NsdServiceInfo resolved) {
+                            InetAddress host = resolved.getHost();
+                            int port = resolved.getPort();
+                            if (host != null && port > 0) {
+                                hostRef.set(host.getHostAddress());
+                                portRef.set(port);
+                                latch.countDown();
+                            }
+                        }
+                    });
+                } catch (Exception ignored) {}
+            }
+
+            @Override
+            public void onServiceLost(NsdServiceInfo serviceInfo) {}
+
+            @Override
+            public void onDiscoveryStopped(String serviceType) {}
+
+            @Override
+            public void onStartDiscoveryFailed(String serviceType, int errorCode) {
                 latch.countDown();
             }
-        });
-        mdns.start();
+
+            @Override
+            public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+        };
+
+        nsd.discoverServices("_adb-tls-pairing._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
         try {
             latch.await(6, TimeUnit.SECONDS);
         } finally {
             try {
-                mdns.stop();
+                nsd.stopServiceDiscovery(listener);
             } catch (Exception ignored) {}
         }
 
