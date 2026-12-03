@@ -375,7 +375,14 @@ public class AdbManager extends AbsAdbConnectionManager {
 
     public void launchTouchDaemonSafe() {
         try {
-            if (isTouchDaemonAlive()) return;
+            String pingReply = pingTouchDaemonRaw();
+            if (ShellTouchServer.PONG_VERSION.equals(pingReply)) {
+                return;
+            }
+            if (pingReply != null) {
+                sendExitToOldDaemon();
+                Thread.sleep(250);
+            }
             String apkPath = appContext.getPackageCodePath();
             String cmd1 = "(setsid nohup app_process -Djava.class.path=" + apkPath
                     + " /system/bin com.nura.wirelesstest.ShellTouchServer </dev/null >/dev/null 2>&1 &)\n";
@@ -409,7 +416,7 @@ public class AdbManager extends AbsAdbConnectionManager {
         }
     }
 
-    public static boolean isTouchDaemonAlive() {
+    private static String pingTouchDaemonRaw() {
         Socket s = null;
         try {
             s = new Socket();
@@ -419,14 +426,35 @@ public class AdbManager extends AbsAdbConnectionManager {
             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
             pw.println("PING");
             String reply = br.readLine();
-            return "PONG".equals(reply != null ? reply.trim() : "");
+            return reply != null ? reply.trim() : null;
         } catch (Throwable ignored) {
-            return false;
+            return null;
         } finally {
             try {
                 if (s != null) s.close();
             } catch (Throwable ignored) {}
         }
+    }
+
+    private static void sendExitToOldDaemon() {
+        Socket s = null;
+        try {
+            s = new Socket();
+            s.connect(new InetSocketAddress("127.0.0.1", ShellTouchServer.PORT), 300);
+            s.setSoTimeout(300);
+            PrintWriter pw = new PrintWriter(s.getOutputStream(), true);
+            pw.println("EXIT");
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (s != null) s.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean isTouchDaemonAlive() {
+        String reply = pingTouchDaemonRaw();
+        return ShellTouchServer.PONG_VERSION.equals(reply) || "PONG".equals(reply);
     }
 
     public static String sendDaemonTap(int x, int y) {
