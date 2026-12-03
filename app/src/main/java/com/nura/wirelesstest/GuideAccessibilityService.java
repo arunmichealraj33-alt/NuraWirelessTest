@@ -1,9 +1,11 @@
 package com.nura.wirelesstest;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
@@ -150,7 +152,7 @@ public class GuideAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo r = roots.get(i);
             String pkg = r.getPackageName() != null ? r.getPackageName().toString().toLowerCase(Locale.ROOT) : "";
 
-            // 1. ஆர்டர் ஸ்கேனிங் (START SCANNING ஆன் ஆக இருந்தால்)
+            // 1. ஆர்டர் ஸ்கேனிங் & கிளிக் டெஸ்ட்
             if (scanModeEnabled && !pkg.isEmpty()
                     && !pkg.contains("settings")
                     && !pkg.contains("systemui")
@@ -218,6 +220,7 @@ public class GuideAccessibilityService extends AccessibilityService {
 
         String foundBtnText = null;
         Rect foundBtnBounds = null;
+        AccessibilityNodeInfo foundBtnNode = null;
         String foundPrice = null;
         StringBuilder lettersSb = new StringBuilder();
 
@@ -250,6 +253,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                             && item.bounds.centerX() > 0 && item.bounds.centerY() > 0) {
                         foundBtnText = t;
                         foundBtnBounds = item.bounds;
+                        foundBtnNode = item.node;
                     }
                 }
             }
@@ -285,7 +289,6 @@ public class GuideAccessibilityService extends AccessibilityService {
             showScanPopup(popupMsg);
         }
 
-        // தனி Auto-Click Test ஆன் ஆக இருந்தால் மட்டும் கிளிக் முயற்சி
         if (autoClickTestEnabled && foundBtnText != null && foundBtnBounds != null) {
             if (now - lastClickAttemptMs < 2500) return;
             lastClickAttemptMs = now;
@@ -294,6 +297,7 @@ public class GuideAccessibilityService extends AccessibilityService {
             final int cy = foundBtnBounds.centerY();
             final String btnLabel = foundBtnText;
             final String fApp = appName;
+            final AccessibilityNodeInfo targetNode = foundBtnNode;
 
             new Thread(new Runnable() {
                 @Override
@@ -305,17 +309,58 @@ public class GuideAccessibilityService extends AccessibilityService {
                             String okMsg = "✅ Clicked \"" + btnLabel + "\" (" + fApp + ") at (" + cx + "," + cy + ") via " + method;
                             AdbManager.setLastClickStatus(okMsg);
                             showScanPopup("✅ CLICKED: " + btnLabel + " (" + method + ")");
-                        } else {
-                            String failMsg = "❌ கிளிக் ஆகல! (" + fApp + ": " + btnLabel + ") — Touch Daemon / ADB Offline";
-                            AdbManager.setLastClickStatus(failMsg);
-                            showScanPopup("❌ Click Offline! (Daemon Stopped)");
+                            return;
                         }
-                    } catch (Throwable e) {
-                        AdbManager.setLastClickStatus("❌ Click Error: " + e.getMessage());
+                    } catch (Throwable ignored) {}
+
+                    // Daemon/ADB offline ஆக இருந்தால் Accessibility Click முயற்சி
+                    boolean accOk = tryAccessibilityFallbackClick(targetNode, cx, cy);
+                    if (accOk) {
+                        String okMsg = "✅ Sent Accessibility Click \"" + btnLabel + "\" (" + fApp + ") at (" + cx + "," + cy + ") [Daemon Offline]";
+                        AdbManager.setLastClickStatus(okMsg);
+                        showScanPopup("👆 Acc Click Sent: " + btnLabel);
+                    } else {
+                        String failMsg = "❌ கிளிக் ஆகல! (" + fApp + ": " + btnLabel + ") — Touch Daemon Offline";
+                        AdbManager.setLastClickStatus(failMsg);
+                        showScanPopup("❌ Click Failed (Daemon Offline)");
                     }
                 }
             }).start();
         }
+    }
+
+    private boolean tryAccessibilityFallbackClick(AccessibilityNodeInfo node, int cx, int cy) {
+        boolean performed = false;
+        try {
+            if (node != null) {
+                if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    performed = true;
+                } else {
+                    AccessibilityNodeInfo cur = node.getParent();
+                    for (int i = 0; i < 5 && cur != null; i++) {
+                        if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            performed = true;
+                            break;
+                        }
+                        cur = cur.getParent();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && cx > 0 && cy > 0) {
+            try {
+                GestureDescription.Builder b = new GestureDescription.Builder();
+                Path p = new Path();
+                p.moveTo(cx, cy);
+                p.lineTo(cx + 1, cy + 1);
+                b.addStroke(new GestureDescription.StrokeDescription(p, 0, 75));
+                if (dispatchGesture(b.build(), null, null)) {
+                    performed = true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return performed;
     }
 
     private boolean tryAutoReadPairingDialog(List<NodeInfoItem> items) {
@@ -687,10 +732,10 @@ public class GuideAccessibilityService extends AccessibilityService {
             Rect r = new Rect();
             node.getBoundsInScreen(r);
             if (node.getText() != null && node.getText().length() > 0) {
-                out.add(new NodeInfoItem(node.getText().toString(), r));
+                out.add(new NodeInfoItem(node.getText().toString(), r, node));
             }
             if (node.getContentDescription() != null && node.getContentDescription().length() > 0) {
-                out.add(new NodeInfoItem(node.getContentDescription().toString(), r));
+                out.add(new NodeInfoItem(node.getContentDescription().toString(), r, node));
             }
         } catch (Throwable ignored) {}
 
@@ -706,10 +751,10 @@ public class GuideAccessibilityService extends AccessibilityService {
                 Rect r = new Rect();
                 node.getBoundsInScreen(r);
                 if (node.getText() != null && node.getText().length() > 0) {
-                    out.add(new NodeInfoItem(node.getText().toString(), r));
+                    out.add(new NodeInfoItem(node.getText().toString(), r, node));
                 }
                 if (node.getContentDescription() != null && node.getContentDescription().length() > 0) {
-                    out.add(new NodeInfoItem(node.getContentDescription().toString(), r));
+                    out.add(new NodeInfoItem(node.getContentDescription().toString(), r, node));
                 }
             }
         } catch (Throwable ignored) {}
@@ -732,9 +777,11 @@ public class GuideAccessibilityService extends AccessibilityService {
     private static class NodeInfoItem {
         String text;
         Rect bounds;
-        NodeInfoItem(String text, Rect bounds) {
+        AccessibilityNodeInfo node;
+        NodeInfoItem(String text, Rect bounds, AccessibilityNodeInfo node) {
             this.text = text;
             this.bounds = bounds;
+            this.node = node;
         }
     }
 
