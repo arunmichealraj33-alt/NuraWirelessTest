@@ -63,6 +63,7 @@ public class GuideAccessibilityService extends AccessibilityService {
     private long lastConnectAttemptMs = 0;
     private long lastScanMs = 0;
     private long lastRobotStepMs = 0;
+    private long lastBuildTapMs = 0;
     private long lastDevJumpMs = 0;
     private volatile boolean isOrderCountdownActive = false;
 
@@ -162,6 +163,7 @@ public class GuideAccessibilityService extends AccessibilityService {
         boolean inSettings = false;
         List<NodeInfoItem> visibleSettingsItems = new ArrayList<NodeInfoItem>();
         AccessibilityNodeInfo settingsRoot = null;
+        boolean lockScreenDetected = false;
 
         for (int i = 0; i < roots.size(); i++) {
             AccessibilityNodeInfo r = roots.get(i);
@@ -187,13 +189,19 @@ public class GuideAccessibilityService extends AccessibilityService {
                     || pkg.contains("coloros")
                     || pkg.contains("oplus")
                     || pkg.contains("samsung")
+                    || pkg.contains("biometric")
                     || pkg.equals("android");
 
             if (!isSystemOrSettings) continue;
 
+            List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
+            collectAllTextNodes(r, allItems);
+
+            if (isLockOrPatternPrompt(r, allItems)) {
+                lockScreenDetected = true;
+            }
+
             if (PhoneBrandGuide.isDeveloperOptionsEnabled(this)) {
-                List<NodeInfoItem> allItems = new ArrayList<NodeInfoItem>();
-                collectAllTextNodes(r, allItems);
                 if (tryAutoReadPairingDialog(allItems)) {
                     return;
                 }
@@ -209,9 +217,18 @@ public class GuideAccessibilityService extends AccessibilityService {
             }
         }
 
-        if (autoSetupRobotActive && inSettings) {
-            runAutoSetupRobot(settingsRoot, visibleSettingsItems, now);
-            return;
+        if (autoSetupRobotActive) {
+            if (lockScreenDetected) {
+                // Pattern / PIN / Password போடும் வரை ரோபோ முழுமையாகக் காத்திருக்கும்!
+                robotDeadlineMs = Math.max(robotDeadlineMs, now + 45000L);
+                lastRobotStepMs = now;
+                showRobotStatusBanner("🔐 உங்கள் Pattern / PIN போடுங்கள் — போட்டதும் தானே தொடரும்!");
+                return;
+            }
+            if (inSettings) {
+                runAutoSetupRobot(settingsRoot, visibleSettingsItems, now);
+                return;
+            }
         }
 
         if (!inSettings || !guideOverlayEnabled) {
@@ -227,6 +244,47 @@ public class GuideAccessibilityService extends AccessibilityService {
         }
     }
 
+    private boolean isLockOrPatternPrompt(AccessibilityNodeInfo root, List<NodeInfoItem> items) {
+        if (hasLockViewId(root)) return true;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            sb.append(items.get(i).text.toLowerCase(Locale.ROOT)).append(" ");
+        }
+        String t = sb.toString();
+        return t.contains("confirm your pattern")
+                || t.contains("draw your pattern")
+                || t.contains("draw pattern")
+                || t.contains("enter your pin")
+                || t.contains("confirm your pin")
+                || t.contains("enter pin")
+                || t.contains("confirm your password")
+                || t.contains("enter your password")
+                || t.contains("verify your identity")
+                || t.contains("verify it's you")
+                || t.contains("wrong pattern");
+    }
+
+    private boolean hasLockViewId(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        try {
+            String vid = node.getViewIdResourceName();
+            if (vid != null) {
+                String low = vid.toLowerCase(Locale.ROOT);
+                if (low.contains("lockpattern")
+                        || low.contains("lock_pattern")
+                        || low.contains("password_entry")
+                        || low.contains("pinentry")
+                        || low.contains("confirm_lock")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        for (int i = 0; i < node.getChildCount(); i++) {
+            if (hasLockViewId(node.getChild(i))) return true;
+        }
+        return false;
+    }
+
     // ==================== 1-CLICK AUTO-PAIR ROBOT ====================
 
     private void runAutoSetupRobot(AccessibilityNodeInfo root, List<NodeInfoItem> items, long now) {
@@ -238,13 +296,13 @@ public class GuideAccessibilityService extends AccessibilityService {
 
         boolean devEnabled = PhoneBrandGuide.isDeveloperOptionsEnabled(this);
 
-        // A. System Confirmation Popups ("Allow wireless debugging?", "Allow USB debugging?")
         StringBuilder fullSb = new StringBuilder();
         for (int i = 0; i < items.size(); i++) {
             fullSb.append(items.get(i).text.toLowerCase(Locale.ROOT)).append(" ");
         }
         String screenLow = fullSb.toString();
 
+        // A. System Confirmation Popups ("Allow wireless debugging?", "Allow USB debugging?")
         if (screenLow.contains("allow wireless debugging") || screenLow.contains("allow usb debugging")
                 || screenLow.contains("always allow on this network") || screenLow.contains("important warning")) {
             showRobotStatusBanner("🤖 Allow பொத்தானை அழுத்துகிறது...");
@@ -275,7 +333,6 @@ public class GuideAccessibilityService extends AccessibilityService {
         // B. Inside "Wireless debugging" sub-screen
         if (screenLow.contains("pair device with pairing code") || screenLow.contains("pair using pairing code")) {
             showRobotStatusBanner("🤖 Pair Code திறக்கிறது...");
-            // Make sure Wireless Debugging top switch is ON
             AccessibilityNodeInfo topSwitch = findFirstSwitchInScreen(root);
             if (topSwitch != null && !topSwitch.isChecked()) {
                 performRobotClick(topSwitch, null);
@@ -294,16 +351,25 @@ public class GuideAccessibilityService extends AccessibilityService {
             }
         }
 
-        // C. If Developer Options is NOT unlocked yet -> unlock Build number 7x
+        // C. If Developer Options is NOT unlocked yet -> tap Build number 7x
         if (!devEnabled) {
+            if (now - lastBuildTapMs < 4000) {
+                showRobotStatusBanner("🔐 Pattern / PIN கேட்டால் போடவும்...");
+                return;
+            }
             showRobotStatusBanner("🤖 Developer Options ஆன் செய்கிறது...");
+            String brand = selectedBrandKey;
             for (int i = 0; i < items.size(); i++) {
                 NodeInfoItem it = items.get(i);
                 String low = it.text.trim().toLowerCase(Locale.ROOT);
-                if (low.equals("build number") || low.contains("miui version") || low.contains("os version")) {
+                boolean isTargetBuild = low.equals("build number")
+                        || (PhoneBrandGuide.BRAND_XIAOMI.equals(brand)
+                            && (low.contains("miui version") || low.contains("os version") || low.contains("hyperos")));
+                if (isTargetBuild) {
+                    lastBuildTapMs = now;
                     for (int k = 0; k < 7; k++) {
                         performRobotClick(it.node, it.bounds);
-                        try { Thread.sleep(60); } catch (Throwable ignored) {}
+                        try { Thread.sleep(65); } catch (Throwable ignored) {}
                     }
                     lastRobotStepMs = now;
                     return;
@@ -355,7 +421,7 @@ public class GuideAccessibilityService extends AccessibilityService {
             return;
         }
 
-        // E. Inside Developer Options -> Turn ON USB Debugging & Wireless Debugging -> Open Wireless Debugging
+        // E. Inside Developer Options -> Turn ON USB & Wireless Debugging -> Open Wireless Debugging
         showRobotStatusBanner("🤖 Wireless Debugging தேடுகிறது...");
 
         for (int i = 0; i < items.size(); i++) {
@@ -557,7 +623,6 @@ public class GuideAccessibilityService extends AccessibilityService {
             }
         }
 
-        // "ACCEPT IN 6/5/4..." இருக்கும்போது 35ms வேகத்தில் ரெடியாகக் காத்திருக்கும்!
         isOrderCountdownActive = (foundCountdownText != null && foundBtnText == null);
 
         String appName = friendlyAppName(pkg);
@@ -601,7 +666,6 @@ public class GuideAccessibilityService extends AccessibilityService {
             showScanPopup(popupMsg);
         }
 
-        // வெறும் "ACCEPT" / "Match" வந்த அதே நொடியில் கிளிக்!
         if (autoClickTestEnabled && foundBtnText != null && foundBtnBounds != null) {
             if (now - lastClickAttemptMs < 2000) return;
             lastClickAttemptMs = now;
@@ -842,7 +906,24 @@ public class GuideAccessibilityService extends AccessibilityService {
         autoSetupRobotActive = false;
         removeOverlaySafe();
         showToast("🎉 Auto-Setup Complete! Nura ஆப்புக்குத் திரும்புகிறது...");
+
         mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    performGlobalAction(GLOBAL_ACTION_BACK);
+                } catch (Throwable ignored) {}
+            }
+        });
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    performGlobalAction(GLOBAL_ACTION_BACK);
+                } catch (Throwable ignored) {}
+            }
+        }, 200);
+        mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -851,7 +932,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                     startActivity(back);
                 } catch (Throwable ignored) {}
             }
-        });
+        }, 420);
     }
 
     private HighlightTarget findBestHighlightTarget(List<NodeInfoItem> items) {
