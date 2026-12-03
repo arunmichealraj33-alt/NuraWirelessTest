@@ -253,7 +253,6 @@ public class AdbManager extends AbsAdbConnectionManager {
         if (!PhoneBrandGuide.isDeveloperOptionsEnabled(appContext)) {
             return false;
         }
-        log("Pairing to " + host + ":" + port);
         boolean ok = pair(host, port, code);
         if (ok) {
             setPairedOnce(appContext, true);
@@ -346,9 +345,7 @@ public class AdbManager extends AbsAdbConnectionManager {
                 launchTouchDaemonSafe();
                 return true;
             }
-        } catch (Throwable e) {
-            log("Direct connect err: " + e.getMessage());
-        }
+        } catch (Throwable ignored) {}
         return false;
     }
 
@@ -364,8 +361,7 @@ public class AdbManager extends AbsAdbConnectionManager {
             if (!ok) {
                 ok = autoConnect(appContext, 8000);
             }
-        } catch (Throwable e) {
-            log("Connect err: " + e.getMessage());
+        } catch (Throwable ignored) {
         } finally {
             releaseMulticastLock(lock);
         }
@@ -377,33 +373,48 @@ public class AdbManager extends AbsAdbConnectionManager {
         return false;
     }
 
-    // ==================== DETACHED TOUCH DAEMON (SURVIVES DEV OPTIONS OFF IF ALLOWED) ====================
-
     public void launchTouchDaemonSafe() {
         try {
             if (isTouchDaemonAlive()) return;
             String apkPath = appContext.getPackageCodePath();
-            String cmd = "(nohup app_process -Djava.class.path=" + apkPath
+            String cmd1 = "(setsid nohup app_process -Djava.class.path=" + apkPath
                     + " /system/bin com.nura.wirelesstest.ShellTouchServer </dev/null >/dev/null 2>&1 &)\n";
-            AdbStream stream = openStream("shell:");
-            OutputStream out = stream.openOutputStream();
-            out.write(cmd.getBytes("UTF-8"));
-            out.write("exit\n".getBytes("UTF-8"));
-            out.flush();
-            Thread.sleep(350);
-            try {
-                stream.close();
-            } catch (Throwable ignored) {}
+            runShellQuick(cmd1);
+            Thread.sleep(450);
+
+            if (!isTouchDaemonAlive()) {
+                String cmd2 = "(nohup app_process -Djava.class.path=" + apkPath
+                        + " /system/bin com.nura.wirelesstest.ShellTouchServer </dev/null >/dev/null 2>&1 &)\n";
+                runShellQuick(cmd2);
+                Thread.sleep(450);
+            }
             notifyUi();
         } catch (Throwable ignored) {}
+    }
+
+    private void runShellQuick(String shellCmd) {
+        AdbStream stream = null;
+        try {
+            stream = openStream("shell:");
+            OutputStream out = stream.openOutputStream();
+            out.write(shellCmd.getBytes("UTF-8"));
+            out.write("exit\n".getBytes("UTF-8"));
+            out.flush();
+            Thread.sleep(150);
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (stream != null) stream.close();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static boolean isTouchDaemonAlive() {
         Socket s = null;
         try {
             s = new Socket();
-            s.connect(new InetSocketAddress("127.0.0.1", ShellTouchServer.PORT), 300);
-            s.setSoTimeout(400);
+            s.connect(new InetSocketAddress("127.0.0.1", ShellTouchServer.PORT), 350);
+            s.setSoTimeout(450);
             PrintWriter pw = new PrintWriter(s.getOutputStream(), true);
             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
             pw.println("PING");
@@ -423,7 +434,7 @@ public class AdbManager extends AbsAdbConnectionManager {
         try {
             s = new Socket();
             s.connect(new InetSocketAddress("127.0.0.1", ShellTouchServer.PORT), 350);
-            s.setSoTimeout(1000);
+            s.setSoTimeout(1200);
             PrintWriter pw = new PrintWriter(s.getOutputStream(), true);
             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
             pw.println("TAP " + x + " " + y);
@@ -476,19 +487,25 @@ public class AdbManager extends AbsAdbConnectionManager {
         return null;
     }
 
-    public synchronized void turnOffDeveloperOptionsViaShell() {
+    public synchronized boolean hideDeveloperOptionsViaShell() {
         try {
-            if (!isConnected()) return;
+            if (!isConnected()) return false;
             launchTouchDaemonSafe();
-            AdbStream stream = openStream("shell:");
-            OutputStream out = stream.openOutputStream();
-            out.write("settings put global development_settings_enabled 0\nexit\n".getBytes("UTF-8"));
-            out.flush();
-            Thread.sleep(250);
-            try {
-                stream.close();
-            } catch (Throwable ignored) {}
+            runShellQuick("settings put global development_settings_enabled 0\n");
+            Thread.sleep(300);
             notifyUi();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public synchronized void restoreDeveloperOptionsViaDaemon() {
+        try {
+            if (isConnected()) {
+                runShellQuick("settings put global development_settings_enabled 1\n");
+                notifyUi();
+            }
         } catch (Throwable ignored) {}
     }
 
