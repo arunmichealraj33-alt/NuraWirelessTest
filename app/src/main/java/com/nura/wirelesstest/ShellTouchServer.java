@@ -19,6 +19,7 @@ public class ShellTouchServer {
 
     private static Object inputManagerInstance;
     private static Method injectMethod;
+    private static Method setDisplayIdMethod;
 
     public static void main(String[] args) {
         try {
@@ -80,27 +81,67 @@ public class ShellTouchServer {
             inputManagerInstance = null;
             injectMethod = null;
         }
+        try {
+            setDisplayIdMethod = MotionEvent.class.getMethod("setDisplayId", int.class);
+        } catch (Throwable ignored) {
+            setDisplayIdMethod = null;
+        }
+    }
+
+    private static MotionEvent buildFingerEvent(long downTime, long eventTime, int action, int x, int y) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 1.0f;
+        coords[0].size = 1.0f;
+
+        MotionEvent ev = MotionEvent.obtain(
+                downTime,
+                eventTime,
+                action,
+                1,
+                props,
+                coords,
+                0,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                0
+        );
+        if (setDisplayIdMethod != null && ev != null) {
+            try {
+                setDisplayIdMethod.invoke(ev, 0);
+            } catch (Throwable ignored) {}
+        }
+        return ev;
     }
 
     private static String performTap(int x, int y) {
         if (inputManagerInstance != null && injectMethod != null) {
             try {
                 long downTime = SystemClock.uptimeMillis();
-                MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
-                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                Boolean ok1 = (Boolean) injectMethod.invoke(inputManagerInstance, down, 0);
+                MotionEvent down = buildFingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y);
+                Boolean ok1 = (Boolean) injectMethod.invoke(inputManagerInstance, down, 2);
                 down.recycle();
 
-                Thread.sleep(40);
+                Thread.sleep(60);
 
                 long upTime = SystemClock.uptimeMillis();
-                MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0);
-                up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                Boolean ok2 = (Boolean) injectMethod.invoke(inputManagerInstance, up, 0);
+                MotionEvent up = buildFingerEvent(downTime, upTime, MotionEvent.ACTION_UP, x, y);
+                Boolean ok2 = (Boolean) injectMethod.invoke(inputManagerInstance, up, 2);
                 up.recycle();
 
                 if (Boolean.TRUE.equals(ok1) && Boolean.TRUE.equals(ok2)) {
-                    return "OK_INPUTMGR";
+                    return "OK_FINGER";
                 }
             } catch (Throwable ignored) {}
         }
