@@ -16,6 +16,7 @@ import java.net.Socket;
 public class ShellTouchServer {
 
     public static final int PORT = 28491;
+    public static final String PONG_VERSION = "PONG_V2";
 
     private static Object inputManagerInstance;
     private static Method injectMethod;
@@ -42,7 +43,7 @@ public class ShellTouchServer {
                     if (line != null) {
                         line = line.trim();
                         if (line.equals("PING")) {
-                            pw.println("PONG");
+                            pw.println(PONG_VERSION);
                         } else if (line.startsWith("TAP ")) {
                             String[] parts = line.split("\\s+");
                             if (parts.length >= 3) {
