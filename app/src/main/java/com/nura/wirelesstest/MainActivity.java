@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
 
     // Wizard Views
     private TextView deviceBadgeTxt;
+    private Button btnOneClickAutoSetup;
     private TextView[] stepSubViews = new TextView[5];
     private TextView[] stepTickViews = new TextView[5];
     private LinearLayout[] stepCardViews = new LinearLayout[5];
@@ -103,6 +104,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (GuideAccessibilityService.autoSetupRobotActive) {
+            GuideAccessibilityService.autoSetupRobotActive = false;
+        }
         refreshAllStates();
         checkConnectionAndReconnectInBg();
     }
@@ -135,6 +139,37 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+    private void startOneClickAutoSetup() {
+        boolean hasOvl = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
+        if (!hasOvl) {
+            Toast.makeText(this, "முதலில் Overlay அனுமதியை ON பண்ணுங்க!", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        if (!GuideAccessibilityService.isServiceConnected) {
+            Toast.makeText(this, "முதலில் Accessibility-ல் Nura Wireless Test ON பண்ணுங்க!", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            return;
+        }
+
+        PairingReceiver.showPairingInputNotification(this);
+        GuideAccessibilityService.selectedBrandKey = selectedBrandKey;
+        GuideAccessibilityService.autoSetupRobotActive = true;
+        GuideAccessibilityService.robotDeadlineMs = System.currentTimeMillis() + 90_000L;
+
+        Toast.makeText(this, "🤖 Auto-Setup தொடங்கியது! முடிந்ததும் தானே திரும்பி வரும்...", Toast.LENGTH_LONG).show();
+
+        if (PhoneBrandGuide.isDeveloperOptionsEnabled(this)) {
+            openDeveloperSettingsSafe();
+        } else {
+            try {
+                startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS));
+            } catch (Exception e) {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            }
+        }
     }
 
     private void hideDevOptionsAction() {
@@ -253,7 +288,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams dpLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        dpLp.bottomMargin = dp(12);
+        dpLp.bottomMargin = dp(10);
         devicePill.setLayoutParams(dpLp);
 
         deviceBadgeTxt = new TextView(this);
@@ -285,6 +320,27 @@ public class MainActivity extends Activity {
         devicePill.addView(btnChangeBrand);
         container.addView(devicePill);
 
+        // 1-CLICK AUTO SETUP & PAIR BUTTON
+        btnOneClickAutoSetup = new Button(this);
+        btnOneClickAutoSetup.setText("🤖 1-CLICK AUTO SETUP & PAIR");
+        btnOneClickAutoSetup.setAllCaps(false);
+        btnOneClickAutoSetup.setTextColor(Color.WHITE);
+        btnOneClickAutoSetup.setTextSize(14f);
+        btnOneClickAutoSetup.setTypeface(null, Typeface.BOLD);
+        btnOneClickAutoSetup.setBackground(roundBg("#7C3AED", 18, 2, "#C084FC"));
+        LinearLayout.LayoutParams ocaLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+        );
+        ocaLp.bottomMargin = dp(12);
+        btnOneClickAutoSetup.setLayoutParams(ocaLp);
+        btnOneClickAutoSetup.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startOneClickAutoSetup();
+            }
+        });
+        container.addView(btnOneClickAutoSetup);
+
         // 5 Neon Wizard Cards
         String[] titles = new String[] {
                 "App Permissions",
@@ -300,11 +356,11 @@ public class MainActivity extends Activity {
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
             card.setBackground(roundBg("#0D1B36", 18, 1, "#1D4ED8"));
-            card.setPadding(dp(12), dp(11), dp(12), dp(11));
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
             LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
             );
-            cLp.bottomMargin = dp(9);
+            cLp.bottomMargin = dp(8);
             card.setLayoutParams(cLp);
 
             TextView numBadge = new TextView(this);
@@ -314,7 +370,7 @@ public class MainActivity extends Activity {
             numBadge.setTypeface(null, Typeface.BOLD);
             numBadge.setGravity(Gravity.CENTER);
             numBadge.setBackground(roundBg("#0284C7", 18, 1, "#38BDF8"));
-            numBadge.setLayoutParams(new LinearLayout.LayoutParams(dp(34), dp(34)));
+            numBadge.setLayoutParams(new LinearLayout.LayoutParams(dp(32), dp(32)));
             card.addView(numBadge);
 
             LinearLayout textCol = new LinearLayout(this);
@@ -345,7 +401,7 @@ public class MainActivity extends Activity {
             tickView.setTypeface(null, Typeface.BOLD);
             tickView.setGravity(Gravity.CENTER);
             tickView.setBackground(roundBg("#E11D48", 16, 1, "#FDA4AF"));
-            tickView.setLayoutParams(new LinearLayout.LayoutParams(dp(30), dp(30)));
+            tickView.setLayoutParams(new LinearLayout.LayoutParams(dp(28), dp(28)));
             card.addView(tickView);
 
             card.setOnClickListener(new View.OnClickListener() {
@@ -361,7 +417,7 @@ public class MainActivity extends Activity {
             container.addView(card);
         }
 
-        // Hide Dev Options Button on Wizard Page (visible once ADB connects)
+        // Hide Dev Options Button on Wizard Page
         btnHideDevWizard = makeBtn("🛡️ HIDE DEV OPTIONS (Porter / Ola திறக்க)", "#0F766E", "#FFFFFF", 16);
         btnHideDevWizard.setVisibility(View.GONE);
         btnHideDevWizard.setOnClickListener(new View.OnClickListener() {
@@ -400,7 +456,7 @@ public class MainActivity extends Activity {
 
         setupBannerTitle = new TextView(this);
         setupBannerTitle.setTextColor(Color.WHITE);
-        setupBannerTitle.setTextSize(17f);
+        setupBannerTitle.setTextSize(16f);
         setupBannerTitle.setTypeface(null, Typeface.BOLD);
         sbTextCol.addView(setupBannerTitle);
 
@@ -603,7 +659,7 @@ public class MainActivity extends Activity {
         clickCard.addView(ccTitle);
 
         TextView ccSub = new TextView(this);
-        ccSub.setText("ஸ்கேன் ஆன ஆர்டரில் Accept / Match பட்டனைத் தானாகவே கிளிக் செய்து பார்க்க இது உதவும்.");
+        ccSub.setText("ACCEPT IN 6/5.. முடிந்து வெறும் ACCEPT வந்தவுடன் தானாகக் கிளிக் செய்து ரிசல்ட் காட்டும்.");
         ccSub.setTextColor(Color.parseColor("#CBD5E1"));
         ccSub.setTextSize(11f);
         ccSub.setPadding(0, dp(4), 0, dp(4));
@@ -770,6 +826,17 @@ public class MainActivity extends Activity {
         boolean step4Done = AdbManager.isPairedOnce(this) || isAdbConnectedCached;
         boolean step5Done = isAdbConnectedCached || isDaemonAliveCached;
 
+        if (!step1Done) {
+            btnOneClickAutoSetup.setText("🤖 1-CLICK AUTO SETUP (முதலில் Step 1 ஆன் செய்க)");
+            btnOneClickAutoSetup.setBackground(roundBg("#475569", 18, 1, "#94A3B8"));
+        } else if (step5Done && isDaemonAliveCached) {
+            btnOneClickAutoSetup.setText("✅ AUTO-SETUP READY! (மறுபடியும் Run செய்யத் தொடவும்)");
+            btnOneClickAutoSetup.setBackground(roundBg("#059669", 18, 2, "#6EE7B7"));
+        } else {
+            btnOneClickAutoSetup.setText("🤖 1-CLICK AUTO SETUP & PAIR (தொடவும்)");
+            btnOneClickAutoSetup.setBackground(roundBg("#7C3AED", 18, 2, "#C084FC"));
+        }
+
         stepSubViews[0].setText("Overlay: " + (hasOvl ? "ON ✓" : "Tap to allow") + "  |  Accessibility: " + (hasAcc ? "ON ✓" : "Tap to allow"));
         stepSubViews[1].setText(PhoneBrandGuide.getDevOptionsSubtitle(selectedBrandKey));
         stepSubViews[2].setText(PhoneBrandGuide.getUsbSecuritySubtitle(selectedBrandKey));
@@ -813,7 +880,7 @@ public class MainActivity extends Activity {
             setupBannerTick.setText("⏳");
             setupBannerTick.setTextColor(Color.parseColor("#0284C7"));
             setupBannerTitle.setText("Setup In Progress");
-            setupBannerSub.setText("சிவப்பு '→' உள்ள ஸ்டெப்பைத் தொட்டு ON செய்யவும்");
+            setupBannerSub.setText("மேலே '🤖 1-CLICK AUTO SETUP & PAIR' அழுத்தவும்");
         }
 
         String touchLabel = isDaemonAliveCached ? "🟢 Daemon READY"
