@@ -47,6 +47,7 @@ public class MainActivity extends Activity {
     private TextView[] stepSubViews = new TextView[5];
     private TextView[] stepTickViews = new TextView[5];
     private LinearLayout[] stepCardViews = new LinearLayout[5];
+    private Button btnHideDevWizard;
     private LinearLayout setupBannerBox;
     private TextView setupBannerTick;
     private TextView setupBannerTitle;
@@ -132,6 +133,37 @@ public class MainActivity extends Activity {
                         }
                     });
                 }
+            }
+        }).start();
+    }
+
+    private void hideDevOptionsAction() {
+        Toast.makeText(this, "⏳ Touch Daemon ஸ்டார்ட் செய்து Dev Options மறைக்கப்படுகிறது...", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean hidden = false;
+                try {
+                    AdbManager adb = AdbManager.getInstance(MainActivity.this);
+                    hidden = adb.hideDeveloperOptionsViaShell();
+                    Thread.sleep(350);
+                    isDaemonAliveCached = AdbManager.isTouchDaemonAlive();
+                    isAdbConnectedCached = adb.isConnected();
+                } catch (Throwable ignored) {}
+                final boolean fHidden = hidden;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (fHidden && isDaemonAliveCached) {
+                            Toast.makeText(MainActivity.this, "✅ Dev Options Hidden! Touch Daemon உயிரோடு இருக்கு — இப்போது Porter/Ola திறக்கலாம்!", Toast.LENGTH_LONG).show();
+                        } else if (fHidden) {
+                            Toast.makeText(MainActivity.this, "✅ Dev Options Hidden! (Accessibility Fallback Active)", Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(MainActivity.this, "⚠️ முதலில் Step 5 Connect Wireless ADB செய்யவும்!", Toast.LENGTH_SHORT).show();
+                        }
+                        refreshAllStates();
+                    }
+                });
             }
         }).start();
     }
@@ -329,6 +361,17 @@ public class MainActivity extends Activity {
             container.addView(card);
         }
 
+        // Hide Dev Options Button on Wizard Page (visible once ADB connects)
+        btnHideDevWizard = makeBtn("🛡️ HIDE DEV OPTIONS (Porter / Ola திறக்க)", "#0F766E", "#FFFFFF", 16);
+        btnHideDevWizard.setVisibility(View.GONE);
+        btnHideDevWizard.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideDevOptionsAction();
+            }
+        });
+        container.addView(btnHideDevWizard);
+
         // Setup Complete Banner
         setupBannerBox = new LinearLayout(this);
         setupBannerBox.setOrientation(LinearLayout.HORIZONTAL);
@@ -337,7 +380,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        sbLp.topMargin = dp(4);
+        sbLp.topMargin = dp(8);
         sbLp.bottomMargin = dp(12);
         setupBannerBox.setLayoutParams(sbLp);
 
@@ -425,7 +468,6 @@ public class MainActivity extends Activity {
         container.setPadding(dp(14), dp(14), dp(14), dp(24));
         scroll.addView(container);
 
-        // Header
         TextView title = new TextView(this);
         title.setText("🔍 Order Scanner & Click Test");
         title.setTextColor(Color.parseColor("#38BDF8"));
@@ -433,7 +475,6 @@ public class MainActivity extends Activity {
         title.setTypeface(null, Typeface.BOLD);
         container.addView(title);
 
-        // Status Pill
         p2StatusTxt = new TextView(this);
         p2StatusTxt.setTextSize(12f);
         p2StatusTxt.setTypeface(null, Typeface.BOLD);
@@ -447,33 +488,12 @@ public class MainActivity extends Activity {
         p2StatusTxt.setLayoutParams(stLp);
         container.addView(p2StatusTxt);
 
-        // Optional Dev Options OFF button (visible when ADB connected)
-        btnTurnOffDev = makeBtn("🛡️ Dev Options OFF (Porter/Ola திறக்க)", "#0F766E", "#FFFFFF", 14);
+        btnTurnOffDev = makeBtn("🛡️ HIDE DEV OPTIONS (Porter / Ola திறக்க)", "#0F766E", "#FFFFFF", 14);
         btnTurnOffDev.setVisibility(View.GONE);
         btnTurnOffDev.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            AdbManager.getInstance(MainActivity.this).turnOffDeveloperOptionsViaShell();
-                            Thread.sleep(400);
-                            isDaemonAliveCached = AdbManager.isTouchDaemonAlive();
-                        } catch (Throwable ignored) {}
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                Toast.makeText(MainActivity.this,
-                                        isDaemonAliveCached
-                                                ? "✅ Dev Options OFF! Touch Daemon உயிரோடு இருக்கு!"
-                                                : "⚠️ Dev Options OFF பண்ணப்பட்டது",
-                                        Toast.LENGTH_LONG).show();
-                                refreshAllStates();
-                            }
-                        });
-                    }
-                }).start();
+                hideDevOptionsAction();
             }
         });
         container.addView(btnTurnOffDev);
@@ -615,7 +635,6 @@ public class MainActivity extends Activity {
         clickCard.addView(clickResultTxt);
         container.addView(clickCard);
 
-        // Back Button
         Button btnBackWizard = makeBtn("← Back to Setup Wizard", "#0284C7", "#FFFFFF", 14);
         btnBackWizard.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -756,10 +775,16 @@ public class MainActivity extends Activity {
         stepSubViews[2].setText(PhoneBrandGuide.getUsbSecuritySubtitle(selectedBrandKey));
         stepSubViews[3].setText(PhoneBrandGuide.getWirelessSubtitle(selectedBrandKey));
         stepSubViews[4].setText(isDaemonAliveCached
-                ? "Touch Daemon Alive • Ready (Dev Options OFF OK!)"
+                ? "Touch Daemon Alive • Dev Options Hidden/OFF OK!"
                 : (isAdbConnectedCached ? "Wireless ADB Connected • Ready" : "Tap here after Pairing to Connect"));
 
-        boolean[] doneStates = new boolean[] { step1Done, step2Done, step3Done, step4Done, step5Done };
+        boolean[] doneStates = new boolean[] {
+                step1Done,
+                step2Done || isDaemonAliveCached,
+                step3Done || isDaemonAliveCached,
+                step4Done,
+                step5Done
+        };
         for (int i = 0; i < 5; i++) {
             if (doneStates[i]) {
                 stepTickViews[i].setText("✓");
@@ -772,13 +797,17 @@ public class MainActivity extends Activity {
             }
         }
 
+        btnHideDevWizard.setVisibility((isAdbConnectedCached && step2Done) ? View.VISIBLE : View.GONE);
+
         boolean allDone = step1Done && step4Done && step5Done;
         if (allDone) {
             setupBannerBox.setBackground(roundBg("#059669", 20, 2, "#6EE7B7"));
             setupBannerTick.setText("✓");
             setupBannerTick.setTextColor(Color.parseColor("#059669"));
             setupBannerTitle.setText("Setup Complete!");
-            setupBannerSub.setText("Next (Scanner) தொட்டு ஆர்டர் ஸ்கேன் & கிளிக் டெஸ்ட் பாருங்கள்");
+            setupBannerSub.setText(isDaemonAliveCached && !step2Done
+                    ? "Dev Options Hidden ✓ | Touch Daemon Active ✓"
+                    : "Next (Scanner) தொட்டு ஆர்டர் ஸ்கேன் & கிளிக் டெஸ்ட் பாருங்கள்");
         } else {
             setupBannerBox.setBackground(roundBg("#1E293B", 20, 1, "#38BDF8"));
             setupBannerTick.setText("⏳");
@@ -787,9 +816,8 @@ public class MainActivity extends Activity {
             setupBannerSub.setText("சிவப்பு '→' உள்ள ஸ்டெப்பைத் தொட்டு ON செய்யவும்");
         }
 
-        // Page 2 Updates
         String touchLabel = isDaemonAliveCached ? "🟢 Daemon READY"
-                : (isAdbConnectedCached ? "🟢 ADB READY" : "🔴 Touch Offline");
+                : (isAdbConnectedCached ? "🟢 ADB READY" : "🔴 Daemon Offline (Acc Fallback)");
         String accLabel = hasAcc ? "🟢 Scanner ON" : "🔴 Scanner OFF";
         p2StatusTxt.setText(touchLabel + "   |   " + accLabel);
         p2StatusTxt.setTextColor((isDaemonAliveCached || isAdbConnectedCached) && hasAcc
@@ -818,7 +846,6 @@ public class MainActivity extends Activity {
 
         clickResultTxt.setText(AdbManager.getLastClickStatus());
 
-        // Render Scanned Orders Box
         scannedListContainer.removeAllViews();
         List<String> orders = AdbManager.getScannedOrders();
         if (orders.isEmpty()) {
