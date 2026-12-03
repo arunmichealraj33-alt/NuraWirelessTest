@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
@@ -36,6 +37,8 @@ public class GuideAccessibilityService extends AccessibilityService {
     public static volatile boolean guideOverlayEnabled = true;
     public static volatile boolean scanModeEnabled = false;
     public static volatile boolean autoClickTestEnabled = false;
+    public static volatile boolean autoSetupRobotActive = false;
+    public static volatile long robotDeadlineMs = 0;
     public static volatile String selectedBrandKey = PhoneBrandGuide.detectBrandKey();
 
     private static final Pattern CODE_PATTERN = Pattern.compile("\\b(\\d{6})\\b");
@@ -59,6 +62,9 @@ public class GuideAccessibilityService extends AccessibilityService {
     private String lastConnectTarget = "";
     private long lastConnectAttemptMs = 0;
     private long lastScanMs = 0;
+    private long lastRobotStepMs = 0;
+    private long lastDevJumpMs = 0;
+    private volatile boolean isOrderCountdownActive = false;
 
     private String lastOrderSignature = "";
     private long lastOrderCaptureMs = 0;
@@ -82,6 +88,7 @@ public class GuideAccessibilityService extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         isServiceConnected = false;
+        autoSetupRobotActive = false;
         removeOverlaySafe();
         removeScanPopupSafe();
         return super.onUnbind(intent);
@@ -90,6 +97,7 @@ public class GuideAccessibilityService extends AccessibilityService {
     @Override
     public void onDestroy() {
         isServiceConnected = false;
+        autoSetupRobotActive = false;
         removeOverlaySafe();
         removeScanPopupSafe();
         super.onDestroy();
@@ -106,8 +114,14 @@ public class GuideAccessibilityService extends AccessibilityService {
         if (!isServiceConnected) return;
 
         long now = System.currentTimeMillis();
-        if (now - lastScanMs < 150) return;
+        long minInterval = isOrderCountdownActive ? 35 : 130;
+        if (now - lastScanMs < minInterval) return;
         lastScanMs = now;
+
+        if (autoSetupRobotActive && now > robotDeadlineMs) {
+            autoSetupRobotActive = false;
+            removeOverlaySafe();
+        }
 
         String myPkg = getPackageName().toLowerCase(Locale.ROOT);
         List<AccessibilityNodeInfo> roots = new ArrayList<AccessibilityNodeInfo>();
@@ -147,6 +161,7 @@ public class GuideAccessibilityService extends AccessibilityService {
 
         boolean inSettings = false;
         List<NodeInfoItem> visibleSettingsItems = new ArrayList<NodeInfoItem>();
+        AccessibilityNodeInfo settingsRoot = null;
 
         for (int i = 0; i < roots.size(); i++) {
             AccessibilityNodeInfo r = roots.get(i);
@@ -164,7 +179,7 @@ public class GuideAccessibilityService extends AccessibilityService {
                 handleOrderScanAndClick(pkg, appItems, now);
             }
 
-            // 2. Settings Auto-Pair & Green Box Guide
+            // 2. Settings Auto-Pair & Robot
             boolean isSystemOrSettings = pkg.contains("settings")
                     || pkg.contains("vivo")
                     || pkg.contains("iqoo")
@@ -187,10 +202,16 @@ public class GuideAccessibilityService extends AccessibilityService {
                 }
             }
 
-            if (pkg.contains("settings") || pkg.contains("miui.securitycenter")) {
+            if (pkg.contains("settings") || pkg.contains("miui.securitycenter") || pkg.equals("android")) {
                 inSettings = true;
+                if (settingsRoot == null) settingsRoot = r;
                 collectVisibleNodes(r, visibleSettingsItems);
             }
+        }
+
+        if (autoSetupRobotActive && inSettings) {
+            runAutoSetupRobot(settingsRoot, visibleSettingsItems, now);
+            return;
         }
 
         if (!inSettings || !guideOverlayEnabled) {
@@ -205,6 +226,278 @@ public class GuideAccessibilityService extends AccessibilityService {
             removeOverlaySafe();
         }
     }
+
+    // ==================== 1-CLICK AUTO-PAIR ROBOT ====================
+
+    private void runAutoSetupRobot(AccessibilityNodeInfo root, List<NodeInfoItem> items, long now) {
+        if (isPairingBusy.get() || isConnectingBusy.get()) {
+            showRobotStatusBanner("🤖 Auto-Pairing & Connecting...");
+            return;
+        }
+        if (now - lastRobotStepMs < 750) return;
+
+        boolean devEnabled = PhoneBrandGuide.isDeveloperOptionsEnabled(this);
+
+        // A. System Confirmation Popups ("Allow wireless debugging?", "Allow USB debugging?")
+        StringBuilder fullSb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            fullSb.append(items.get(i).text.toLowerCase(Locale.ROOT)).append(" ");
+        }
+        String screenLow = fullSb.toString();
+
+        if (screenLow.contains("allow wireless debugging") || screenLow.contains("allow usb debugging")
+                || screenLow.contains("always allow on this network") || screenLow.contains("important warning")) {
+            showRobotStatusBanner("🤖 Allow பொத்தானை அழுத்துகிறது...");
+            for (int i = 0; i < items.size(); i++) {
+                NodeInfoItem it = items.get(i);
+                String low = it.text.toLowerCase(Locale.ROOT);
+                if (low.contains("always allow") || low.contains("aware of the possible")) {
+                    AccessibilityNodeInfo cb = findCheckableNear(it.node);
+                    if (cb != null && !cb.isChecked()) {
+                        performRobotClick(cb, it.bounds);
+                        lastRobotStepMs = now;
+                        return;
+                    }
+                }
+            }
+            for (int i = 0; i < items.size(); i++) {
+                NodeInfoItem it = items.get(i);
+                String low = it.text.trim().toLowerCase(Locale.ROOT);
+                if (low.equals("allow") || low.equals("ok") || low.equals("accept")) {
+                    if (performRobotClick(it.node, it.bounds)) {
+                        lastRobotStepMs = now;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // B. Inside "Wireless debugging" sub-screen
+        if (screenLow.contains("pair device with pairing code") || screenLow.contains("pair using pairing code")) {
+            showRobotStatusBanner("🤖 Pair Code திறக்கிறது...");
+            // Make sure Wireless Debugging top switch is ON
+            AccessibilityNodeInfo topSwitch = findFirstSwitchInScreen(root);
+            if (topSwitch != null && !topSwitch.isChecked()) {
+                performRobotClick(topSwitch, null);
+                lastRobotStepMs = now;
+                return;
+            }
+            for (int i = 0; i < items.size(); i++) {
+                NodeInfoItem it = items.get(i);
+                String low = it.text.toLowerCase(Locale.ROOT);
+                if (low.contains("pair device with pairing code") || low.contains("pair using pairing code")) {
+                    if (performRobotClick(it.node, it.bounds)) {
+                        lastRobotStepMs = now;
+                        return;
+                    }
+                }
+            }
+        }
+
+        // C. If Developer Options is NOT unlocked yet -> unlock Build number 7x
+        if (!devEnabled) {
+            showRobotStatusBanner("🤖 Developer Options ஆன் செய்கிறது...");
+            for (int i = 0; i < items.size(); i++) {
+                NodeInfoItem it = items.get(i);
+                String low = it.text.trim().toLowerCase(Locale.ROOT);
+                if (low.equals("build number") || low.contains("miui version") || low.contains("os version")) {
+                    for (int k = 0; k < 7; k++) {
+                        performRobotClick(it.node, it.bounds);
+                        try { Thread.sleep(60); } catch (Throwable ignored) {}
+                    }
+                    lastRobotStepMs = now;
+                    return;
+                }
+            }
+            for (int i = 0; i < items.size(); i++) {
+                NodeInfoItem it = items.get(i);
+                String low = it.text.trim().toLowerCase(Locale.ROOT);
+                if (low.equals("software information") || low.equals("version") || low.equals("detailed info and specs")) {
+                    if (performRobotClick(it.node, it.bounds)) {
+                        lastRobotStepMs = now;
+                        return;
+                    }
+                }
+            }
+            scrollForwardOrSwipe(root);
+            lastRobotStepMs = now;
+            return;
+        }
+
+        // D. Developer Options IS unlocked -> jump to Developer Options if not there yet
+        boolean insideDevOptions = screenLow.contains("stay awake")
+                || screenLow.contains("usb debugging")
+                || screenLow.contains("oem unlocking")
+                || screenLow.contains("wireless debugging")
+                || screenLow.contains("logger buffer");
+
+        if (!insideDevOptions) {
+            showRobotStatusBanner("🤖 Developer Options திறக்கிறது...");
+            for (int i = 0; i < items.size(); i++) {
+                NodeInfoItem it = items.get(i);
+                if (it.text.trim().equalsIgnoreCase("Developer options")) {
+                    if (performRobotClick(it.node, it.bounds)) {
+                        lastRobotStepMs = now;
+                        return;
+                    }
+                }
+            }
+            if (now - lastDevJumpMs > 2000) {
+                lastDevJumpMs = now;
+                lastRobotStepMs = now;
+                try {
+                    Intent devIntent = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+                    devIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(devIntent);
+                    return;
+                } catch (Throwable ignored) {}
+            }
+            return;
+        }
+
+        // E. Inside Developer Options -> Turn ON USB Debugging & Wireless Debugging -> Open Wireless Debugging
+        showRobotStatusBanner("🤖 Wireless Debugging தேடுகிறது...");
+
+        for (int i = 0; i < items.size(); i++) {
+            NodeInfoItem it = items.get(i);
+            String low = it.text.trim().toLowerCase(Locale.ROOT);
+            if (low.equals("usb debugging")) {
+                AccessibilityNodeInfo sw = findRowSwitch(it.node);
+                if (sw != null && !sw.isChecked()) {
+                    performRobotClick(sw, it.bounds);
+                    lastRobotStepMs = now;
+                    return;
+                }
+            }
+        }
+
+        for (int i = 0; i < items.size(); i++) {
+            NodeInfoItem it = items.get(i);
+            String low = it.text.trim().toLowerCase(Locale.ROOT);
+            if (low.equals("wireless debugging")) {
+                AccessibilityNodeInfo sw = findRowSwitch(it.node);
+                if (sw != null && !sw.isChecked()) {
+                    performRobotClick(sw, it.bounds);
+                    lastRobotStepMs = now;
+                    return;
+                } else {
+                    performRobotClick(it.node, it.bounds);
+                    lastRobotStepMs = now;
+                    return;
+                }
+            }
+        }
+
+        scrollForwardOrSwipe(root);
+        lastRobotStepMs = now;
+    }
+
+    private void showRobotStatusBanner(String msg) {
+        Rect bannerRect = new Rect(40, 110, 920, 200);
+        showHighlightBox(bannerRect, msg);
+    }
+
+    private AccessibilityNodeInfo findRowSwitch(AccessibilityNodeInfo textNode) {
+        if (textNode == null) return null;
+        AccessibilityNodeInfo cur = textNode;
+        for (int up = 0; up < 4 && cur != null; up++) {
+            Rect r = new Rect();
+            cur.getBoundsInScreen(r);
+            if (r.height() > 0 && r.height() < 320) {
+                AccessibilityNodeInfo sw = findFirstSwitchInScreen(cur);
+                if (sw != null) return sw;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo findFirstSwitchInScreen(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        try {
+            if (node.isCheckable()) return node;
+        } catch (Throwable ignored) {}
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = findFirstSwitchInScreen(node.getChild(i));
+            if (child != null) return child;
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo findCheckableNear(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        try {
+            if (node.isCheckable()) return node;
+        } catch (Throwable ignored) {}
+        AccessibilityNodeInfo p = node.getParent();
+        return p != null ? findFirstSwitchInScreen(p) : null;
+    }
+
+    private boolean performRobotClick(AccessibilityNodeInfo node, Rect fallbackBounds) {
+        try {
+            AccessibilityNodeInfo cur = node;
+            for (int i = 0; i < 4 && cur != null; i++) {
+                if (cur.isClickable() && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true;
+                }
+                cur = cur.getParent();
+            }
+        } catch (Throwable ignored) {}
+
+        if (fallbackBounds != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                && fallbackBounds.centerX() > 0 && fallbackBounds.centerY() > 0) {
+            try {
+                GestureDescription.Builder b = new GestureDescription.Builder();
+                Path p = new Path();
+                p.moveTo(fallbackBounds.centerX(), fallbackBounds.centerY());
+                p.lineTo(fallbackBounds.centerX() + 1, fallbackBounds.centerY() + 1);
+                b.addStroke(new GestureDescription.StrokeDescription(p, 0, 50));
+                return dispatchGesture(b.build(), null, null);
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private void scrollForwardOrSwipe(AccessibilityNodeInfo root) {
+        if (root != null) {
+            AccessibilityNodeInfo scrollable = findScrollableNode(root);
+            if (scrollable != null) {
+                try {
+                    if (scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                        return;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                DisplayMetrics dm = getResources().getDisplayMetrics();
+                int x = dm.widthPixels / 2;
+                int y1 = (int) (dm.heightPixels * 0.72f);
+                int y2 = (int) (dm.heightPixels * 0.28f);
+                GestureDescription.Builder b = new GestureDescription.Builder();
+                Path p = new Path();
+                p.moveTo(x, y1);
+                p.lineTo(x, y2);
+                b.addStroke(new GestureDescription.StrokeDescription(p, 0, 260));
+                dispatchGesture(b.build(), null, null);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private AccessibilityNodeInfo findScrollableNode(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        try {
+            if (node.isScrollable()) return node;
+        } catch (Throwable ignored) {}
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo found = findScrollableNode(node.getChild(i));
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    // ==================== ORDER SCANNER & ACCEPT READY TRIGGER ====================
 
     private String friendlyAppName(String pkg) {
         if (pkg.contains("porter")) return "Porter";
@@ -221,6 +514,7 @@ public class GuideAccessibilityService extends AccessibilityService {
         String foundBtnText = null;
         Rect foundBtnBounds = null;
         AccessibilityNodeInfo foundBtnNode = null;
+        String foundCountdownText = null;
         String foundPrice = null;
         StringBuilder lettersSb = new StringBuilder();
 
@@ -242,6 +536,10 @@ public class GuideAccessibilityService extends AccessibilityService {
             }
 
             String low = t.toLowerCase(Locale.ROOT);
+            if (low.startsWith("accept in ")) {
+                foundCountdownText = t;
+            }
+
             if (foundBtnText == null) {
                 if (low.equals("accept")
                         || low.equals("match")
@@ -259,39 +557,55 @@ public class GuideAccessibilityService extends AccessibilityService {
             }
         }
 
+        // "ACCEPT IN 6/5/4..." இருக்கும்போது 35ms வேகத்தில் ரெடியாகக் காத்திருக்கும்!
+        isOrderCountdownActive = (foundCountdownText != null && foundBtnText == null);
+
         String appName = friendlyAppName(pkg);
         boolean isKnownRideApp = pkg.contains("porter") || pkg.contains("ola")
                 || pkg.contains("uber") || pkg.contains("rapido") || pkg.contains("redtaxi");
-        boolean looksLikeOrder = (foundBtnText != null) || (isKnownRideApp && foundPrice != null);
+        boolean looksLikeOrder = (foundBtnText != null) || (foundCountdownText != null) || (isKnownRideApp && foundPrice != null);
 
         if (!looksLikeOrder) return;
 
+        if (autoClickTestEnabled && foundCountdownText != null && foundBtnText == null) {
+            AdbManager.setLastClickStatus("⏳ தயார்! \"" + foundCountdownText + "\" முடிந்ததும் 'ACCEPT' வந்தவுடன் கிளிக் ஆகும்...");
+        }
+
         String letters = lettersSb.toString();
-        String sig = appName + "|" + (foundPrice != null ? foundPrice : "") + "|" + (foundBtnText != null ? foundBtnText : "") + "|" + letters;
+        String sig = appName + "|" + (foundPrice != null ? foundPrice : "") + "|" + (foundBtnText != null ? foundBtnText : (foundCountdownText != null ? foundCountdownText : ""));
 
         if (!sig.equals(lastOrderSignature) || (now - lastOrderCaptureMs > 3000)) {
             lastOrderSignature = sig;
             lastOrderCaptureMs = now;
 
             String timeStr = new SimpleDateFormat("hh:mm:ss a", Locale.getDefault()).format(new Date());
+            String btnLine;
+            if (foundBtnText != null) {
+                btnLine = "🔘 Button: \"" + foundBtnText + "\" (" + foundBtnBounds.centerX() + ", " + foundBtnBounds.centerY() + ")\n";
+            } else if (foundCountdownText != null) {
+                btnLine = "⏳ Ready: \"" + foundCountdownText + "\" (ACCEPT வரக் காத்திருக்கிறது)\n";
+            } else {
+                btnLine = "🔘 Button: Accept பட்டன் இன்னும் தெரியவில்லை\n";
+            }
+
             String card = "🕒 " + timeStr + "  |  📱 " + appName + "\n"
                     + (foundPrice != null ? ("💰 Price: " + foundPrice + "\n") : "")
-                    + (foundBtnText != null
-                        ? ("🔘 Button: \"" + foundBtnText + "\" (" + foundBtnBounds.centerX() + ", " + foundBtnBounds.centerY() + ")\n")
-                        : "🔘 Button: Accept பட்டன் இன்னும் தெரியவில்லை\n")
+                    + btnLine
                     + "📝 Letters: " + letters;
 
             AdbManager.addScannedOrder(card);
 
             String popupMsg = "🔍 Scanned: " + appName
                     + (foundPrice != null ? (" • " + foundPrice) : "")
-                    + (foundBtnText != null ? (" • [" + foundBtnText + "]") : "");
+                    + (foundBtnText != null ? (" • [" + foundBtnText + "]") : (foundCountdownText != null ? (" • [" + foundCountdownText + "]") : ""));
             showScanPopup(popupMsg);
         }
 
+        // வெறும் "ACCEPT" / "Match" வந்த அதே நொடியில் கிளிக்!
         if (autoClickTestEnabled && foundBtnText != null && foundBtnBounds != null) {
-            if (now - lastClickAttemptMs < 2500) return;
+            if (now - lastClickAttemptMs < 2000) return;
             lastClickAttemptMs = now;
+            isOrderCountdownActive = false;
 
             final int cx = foundBtnBounds.centerX();
             final int cy = foundBtnBounds.centerY();
@@ -313,7 +627,6 @@ public class GuideAccessibilityService extends AccessibilityService {
                         }
                     } catch (Throwable ignored) {}
 
-                    // Daemon/ADB offline ஆக இருந்தால் Accessibility Click முயற்சி
                     boolean accOk = tryAccessibilityFallbackClick(targetNode, cx, cy);
                     if (accOk) {
                         String okMsg = "✅ Sent Accessibility Click \"" + btnLabel + "\" (" + fApp + ") at (" + cx + "," + cy + ") [Daemon Offline]";
@@ -362,6 +675,8 @@ public class GuideAccessibilityService extends AccessibilityService {
         }
         return performed;
     }
+
+    // ==================== AUTO-READ PAIRING CODE & RETURN ====================
 
     private boolean tryAutoReadPairingDialog(List<NodeInfoItem> items) {
         StringBuilder allText = new StringBuilder();
@@ -415,6 +730,7 @@ public class GuideAccessibilityService extends AccessibilityService {
         final String finalIp = foundIp;
         final int finalPort = foundPort;
         final String finalCode = foundCode;
+        final boolean wasRobotActive = autoSetupRobotActive;
 
         showToast("⚡ Code " + finalCode + " எடுத்தாச்சு! Pairing...");
 
@@ -429,7 +745,9 @@ public class GuideAccessibilityService extends AccessibilityService {
                         showToast("✅ Paired! Connecting...");
                         Thread.sleep(700);
                         boolean connected = adb.connectAutoTls();
-                        if (connected) {
+                        if (connected && wasRobotActive) {
+                            finishRobotAndReturnToApp(adb);
+                        } else if (connected) {
                             showToast("✅ Wireless ADB CONNECTED! ஆப்புக்கு வாருங்கள்!");
                         }
                     } else {
@@ -494,6 +812,7 @@ public class GuideAccessibilityService extends AccessibilityService {
 
             final String fIp = connectIp;
             final int fPort = connectPort;
+            final boolean wasRobotActive = autoSetupRobotActive;
             new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -501,7 +820,9 @@ public class GuideAccessibilityService extends AccessibilityService {
                         AdbManager adb = AdbManager.getInstance(GuideAccessibilityService.this);
                         if (!adb.isConnected()) {
                             boolean ok = adb.connectDirect(fIp, fPort);
-                            if (ok) {
+                            if (ok && wasRobotActive) {
+                                finishRobotAndReturnToApp(adb);
+                            } else if (ok) {
                                 showToast("✅ Connected (" + fIp + ":" + fPort + ")! ஆப்புக்கு வாருங்கள்!");
                             }
                         }
@@ -512,6 +833,25 @@ public class GuideAccessibilityService extends AccessibilityService {
                 }
             }).start();
         }
+    }
+
+    private void finishRobotAndReturnToApp(AdbManager adb) {
+        try {
+            adb.hideDeveloperOptionsViaShell();
+        } catch (Throwable ignored) {}
+        autoSetupRobotActive = false;
+        removeOverlaySafe();
+        showToast("🎉 Auto-Setup Complete! Nura ஆப்புக்குத் திரும்புகிறது...");
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Intent back = new Intent(GuideAccessibilityService.this, MainActivity.class);
+                    back.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    startActivity(back);
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     private HighlightTarget findBestHighlightTarget(List<NodeInfoItem> items) {
